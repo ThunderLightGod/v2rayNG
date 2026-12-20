@@ -103,6 +103,10 @@
     {
       "name": "download_label",
       "value": "下载"
+    },
+    {
+      "name": "reason_pasteboard",
+      "value": "用于从剪贴板粘贴分享链接、导入订阅地址以及备份和恢复节点配置"
     }
   ]
 }

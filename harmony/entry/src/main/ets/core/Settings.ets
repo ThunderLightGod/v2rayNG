@@ -42,6 +42,12 @@ export const PER_APP_OFF: string = 'off';
 export const PER_APP_EXCLUDE: string = 'exclude';
 export const PER_APP_ONLY: string = 'only';
 
+/** Appearance preferences, applied to the palette in Theme.ets. */
+export const THEME_SYSTEM: string = 'system';
+export const THEME_LIGHT: string = 'light';
+export const THEME_DARK: string = 'dark';
+export const THEMES: string[] = [THEME_SYSTEM, THEME_LIGHT, THEME_DARK];
+
 export class RouteRule {
   id: string = '';
   kind: string = RULE_KIND_DOMAIN;
@@ -63,6 +69,7 @@ export class AppSettings {
   excludedApps: string[] = [];
   includedApps: string[] = [];
   proxyOnly: boolean = false;
+  themeMode: string = THEME_SYSTEM;
 }
 
 export function newRuleId(): string {
@@ -92,6 +99,7 @@ export function cloneSettings(source: AppSettings): AppSettings {
   copy.excludedApps = source.excludedApps.slice();
   copy.includedApps = source.includedApps.slice();
   copy.proxyOnly = source.proxyOnly;
+  copy.themeMode = source.themeMode;
   const rules: RouteRule[] = [];
   for (let i = 0; i < source.rules.length; i++) {
     rules.push(cloneRule(source.rules[i]));
@@ -289,6 +297,15 @@ function normalizePerAppMode(mode: string): string {
   return PER_APP_OFF;
 }
 
+function normalizeThemeMode(mode: string): string {
+  for (let i = 0; i < THEMES.length; i++) {
+    if (THEMES[i] === mode) {
+      return mode;
+    }
+  }
+  return THEME_SYSTEM;
+}
+
 function normalizeAppList(source: string[] | undefined): string[] {
   const result: string[] = [];
   if (!Array.isArray(source)) {
@@ -359,6 +376,7 @@ export function normalizeSettings(raw: AppSettings | undefined): AppSettings {
     settings.perAppMode = PER_APP_OFF;
   }
   settings.proxyOnly = raw.proxyOnly ?? false;
+  settings.themeMode = normalizeThemeMode(raw.themeMode ?? THEME_SYSTEM);
   return settings;
 }
 
@@ -380,6 +398,9 @@ export function parseSettings(json: string): AppSettings {
  * the settings are valid, otherwise a message to show to the user.
  */
 export function validateSettings(settings: AppSettings): string {
+  if (normalizeThemeMode(settings.themeMode) !== settings.themeMode) {
+    return '外观主题无效';
+  }
   if (!isValidIpAddress(settings.dnsServer)) {
     return 'DNS 服务器必须是有效的 IPv4 或 IPv6 地址';
   }

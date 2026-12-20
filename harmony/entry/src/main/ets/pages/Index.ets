@@ -1,9 +1,10 @@
 /*
  * Main page of the HarmonyOS v2rayNG client: VPN state, node management
  * (group tabs, search, sort, real-delay test, rename, share-link copy,
- * delete), subscription management (add, update, delete) and runtime logs.
+ * delete), subscription management (add, update, rename, delete), runtime logs,
+ * routing/proxy settings, theme appearance and clipboard import/export/backup.
  */
-import { common, Want } from '@kit.AbilityKit';
+import { abilityAccessCtrl, common, Permissions, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import {
@@ -69,6 +70,9 @@ import {
   RULE_KIND_DOMAIN,
   RULE_KIND_IP,
   RULE_KIND_KEYWORD,
+  THEME_DARK,
+  THEME_LIGHT,
+  THEME_SYSTEM,
   RouteRule,
   cloneRule,
   isValidRuleValue,
@@ -79,17 +83,15 @@ import {
 } from '../core/Settings';
 import { getXrayVersion } from '../core/Native';
 import { DelayOutcome, testProfileDelay } from '../core/DelayTest';
+import { ThemePalette, resolvePalette } from '../core/Theme';
+import {
+  BackupPayload,
+  BackupParseResult,
+  buildBackupJson,
+  joinExportLinks,
+  parseBackupJson
+} from '../core/Backup';
 
-const COLOR_PRIMARY: string = '#2C6BED';
-const COLOR_DANGER: string = '#E84026';
-const COLOR_SUCCESS: string = '#00B42A';
-const COLOR_WARNING: string = '#FF7D00';
-const COLOR_TEXT: string = '#1F2329';
-const COLOR_SUBTEXT: string = '#646A73';
-const COLOR_HINT: string = '#86909C';
-const COLOR_BG: string = '#F2F3F5';
-const COLOR_CARD: string = '#FFFFFF';
-const COLOR_DIVIDER: string = '#F2F3F5';
 const STATUS_POLL_MS: number = 1000;
 
 const TAB_NODES: number = 0;
@@ -103,6 +105,7 @@ const SORT_DELAY: number = 2;
 
 const CONFIRM_NODE: string = 'node';
 const CONFIRM_SUBSCRIPTION: string = 'subscription';
+const CONFIRM_RESTORE: string = 'restore';
 
 class GroupChip {
   id: string = '';
@@ -159,6 +162,7 @@ struct Index {
   @State confirmText: string = '';
   @State logText: string = '';
   @State coreVersion: string = '';
+  @StorageProp('systemDark') systemDark: boolean = false;
   @State busy: boolean = false;
   @State settings: AppSettings = new AppSettings();
   @State setProxyOnly: boolean = false;
@@ -177,8 +181,11 @@ struct Index {
   @State ruleKind: string = RULE_KIND_DOMAIN;
   @State ruleAction: string = RULE_ACTION_PROXY;
   @State ruleValue: string = '';
+  @State setThemeMode: string = THEME_SYSTEM;
   private uiContext: common.UIAbilityContext | null = null;
   private pollTimer: number = -1;
+  private renameIsSubscription: boolean = false;
+  private pendingRestore: BackupPayload | null = null;
 
   aboutToAppear(): void {
     this.uiContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -313,6 +320,49 @@ struct Index {
     }
   }
 
+  /** Palette for the appearance mode currently selected in the settings draft (live preview). */
+  private theme(): ThemePalette {
+    return resolvePalette(this.setThemeMode, this.systemDark);
+  }
+
+  /**
+   * Reading the system pasteboard requires the user_grant READ_PASTEBOARD
+   * permission on HarmonyOS NEXT. Without it getData() resolves with an empty
+   * record, so ask for consent the first time and remember the decision.
+   */
+  private async ensureClipboardReadPermission(): Promise<boolean> {
+    const permission: Permissions = 'ohos.permission.READ_PASTEBOARD';
+    const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+    const context: common.UIAbilityContext = this.requireContext();
+    const tokenId: number = context.applicationInfo.accessTokenId;
+    const status: abilityAccessCtrl.GrantStatus = atManager.checkAccessTokenSync(tokenId, permission);
+    if (status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+      return true;
+    }
+    const result = await atManager.requestPermissionsFromUser(context, [permission]);
+    return result.authResults.length > 0 && result.authResults[0] === 0;
+  }
+
+  /** Resolves null when the user declined clipboard read access. */
+  private async readClipboardText(): Promise<string | null> {
+    const granted: boolean = await this.ensureClipboardReadPermission();
+    if (!granted) {
+      this.showToast('未授予剪贴板读取权限，请在系统设置中允许后重试');
+      return null;
+    }
+    const data: pasteboard.PasteData = await pasteboard.getSystemPasteboard().getData();
+    const text: string = data.getPrimaryText();
+    if (text === null || text === undefined) {
+      return '';
+    }
+    return text;
+  }
+
+  private async writeClipboardText(text: string): Promise<void> {
+    const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    await pasteboard.getSystemPasteboard().setData(data);
+  }
+
   private isActive(): boolean {
     return this.status.state === 'running' || this.status.state === 'starting' || this.status.state === 'stopping';
   }
@@ -320,14 +370,14 @@ struct Index {
   private statusColor(): string {
     switch (this.status.state) {
       case 'running':
-        return COLOR_SUCCESS;
+        return this.theme().success;
       case 'starting':
       case 'stopping':
-        return COLOR_WARNING;
+        return this.theme().warning;
       case 'error':
-        return COLOR_DANGER;
+        return this.theme().danger;
       default:
-        return COLOR_HINT;
+        return this.theme().hint;
     }
   }
 
@@ -424,12 +474,12 @@ struct Index {
 
   private delayColor(item: V2Profile): string {
     if (item.delayMs < 0) {
-      return COLOR_DANGER;
+      return this.theme().danger;
     }
     if (item.delayMs < 150) {
-      return COLOR_SUCCESS;
+      return this.theme().success;
     }
-    return item.delayMs < 500 ? COLOR_WARNING : COLOR_DANGER;
+    return item.delayMs < 500 ? this.theme().warning : this.theme().danger;
   }
 
   private nodeMenu(item: V2Profile): MenuElement[] {
@@ -489,15 +539,46 @@ struct Index {
     if (profile === null) {
       return;
     }
+    this.renameIsSubscription = false;
     this.renameGuid = guid;
     this.renameInput = profile.name;
+    this.showRename = true;
+  }
+
+  private openSubRenameDialog(subId: string): void {
+    const sub: V2Subscription | undefined =
+      this.subscriptions.find((item: V2Subscription) => item.id === subId);
+    if (sub === undefined) {
+      return;
+    }
+    this.renameIsSubscription = true;
+    this.renameGuid = subId;
+    this.renameInput = sub.name;
     this.showRename = true;
   }
 
   private confirmRename(): void {
     const name: string = this.renameInput.trim();
     if (name.length === 0) {
-      this.showToast('节点名称不能为空');
+      this.showToast(this.renameIsSubscription ? '订阅名称不能为空' : '节点名称不能为空');
+      return;
+    }
+    if (this.renameIsSubscription) {
+      const index: number = this.subscriptions.findIndex((item: V2Subscription) =>
+        item.id === this.renameGuid);
+      if (index < 0) {
+        this.showRename = false;
+        return;
+      }
+      const updatedSub: V2Subscription = normalizeSubscription(this.subscriptions[index]);
+      updatedSub.name = name;
+      const nextSubs: V2Subscription[] = this.subscriptions.slice();
+      nextSubs[index] = updatedSub;
+      this.subscriptions = nextSubs;
+      this.showRename = false;
+      this.persistState().catch(() => {
+        this.showToast('保存订阅失败');
+      });
       return;
     }
     const profile: V2Profile | null = this.profileByGuid(this.renameGuid);
@@ -539,13 +620,19 @@ struct Index {
   private confirmDelete(): void {
     const kind: string = this.confirmKind;
     const target: string = this.confirmTargetId;
+    const restorePayload: BackupPayload | null = this.pendingRestore;
     this.confirmKind = '';
     this.confirmTargetId = '';
     this.confirmText = '';
+    this.pendingRestore = null;
     if (kind === CONFIRM_NODE) {
       this.removeProfile(target);
     } else if (kind === CONFIRM_SUBSCRIPTION) {
       this.removeSubscription(target);
+    } else if (kind === CONFIRM_RESTORE && restorePayload !== null) {
+      this.applyRestore(restorePayload).catch(() => {
+        this.showToast('恢复备份失败');
+      });
     }
   }
 
@@ -655,13 +742,50 @@ struct Index {
     this.showImport = false;
   }
 
-  private confirmImport(): void {
+  private async pasteClipboardToImport(): Promise<void> {
+    try {
+      const text: string | null = await this.readClipboardText();
+      if (text === null) {
+        return;
+      }
+      if (text.trim().length === 0) {
+        this.showToast('剪贴板为空，没有可粘贴的链接');
+        return;
+      }
+      this.importText = text;
+    } catch (error) {
+      this.showToast('读取剪贴板失败: ' + this.describeError(error as Object));
+    }
+  }
+
+  /**
+   * Imports share links and subscription URLs in one go: http(s) lines are
+   * fetched as subscriptions, everything else goes through the share-link
+   * parser (vmess/vless/ss/trojan/...).
+   */
+  private async confirmImport(): Promise<void> {
     const text: string = this.importText.trim();
     if (text.length === 0) {
       this.showToast('请先粘贴分享链接');
       return;
     }
-    const outcome: ImportOutcome = importShareText(text, this.profiles);
+    const lines: string[] = text.split(/\r?\n/);
+    const linkLines: string[] = [];
+    const subUrls: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line: string = lines[i].trim();
+      if (line.length === 0) {
+        continue;
+      }
+      if (isSupportedSubscriptionUrl(line)) {
+        if (subUrls.indexOf(line) < 0) {
+          subUrls.push(line);
+        }
+      } else {
+        linkLines.push(line);
+      }
+    }
+    const outcome: ImportOutcome = importShareText(linkLines.join('\n'), this.profiles);
     if (outcome.added.length > 0) {
       const merged: V2Profile[] = this.profiles.concat(outcome.added);
       this.profiles = merged;
@@ -676,19 +800,72 @@ struct Index {
         this.showToast('保存节点失败');
       });
     }
+    let addedSubs: number = 0;
+    let failedSubs: number = 0;
+    let duplicateSubs: number = 0;
+    let firstSubError: string = '';
+    const importBusy: boolean = this.subBusy;
+    if (subUrls.length > 0 && !importBusy) {
+      this.subBusy = true;
+      for (let i = 0; i < subUrls.length; i++) {
+        const url: string = subUrls[i];
+        if (this.subscriptions.findIndex((item: V2Subscription) => item.url === url) >= 0) {
+          duplicateSubs++;
+          continue;
+        }
+        const subName: string = defaultSubscriptionName(url);
+        const sub: V2Subscription = new V2Subscription();
+        sub.id = newSubscriptionId();
+        sub.name = subName;
+        sub.url = url;
+        this.subscriptions = this.subscriptions.concat([sub]);
+        this.subBusyLabel = `正在拉取订阅（${i + 1}/${subUrls.length}）「${subName}」…`;
+        const ok: boolean = await this.performSubscriptionUpdate(sub.id, false);
+        if (ok) {
+          addedSubs++;
+        } else {
+          failedSubs++;
+          const saved: V2Subscription | undefined =
+            this.subscriptions.find((item: V2Subscription) => item.id === sub.id);
+          if (firstSubError.length === 0 && saved !== undefined && saved.lastError.length > 0) {
+            firstSubError = saved.lastError;
+          }
+        }
+      }
+      this.subBusy = false;
+      this.subBusyLabel = '';
+    }
     this.showImport = false;
+    if (subUrls.length > 0) {
+      this.activeTab = TAB_SUBSCRIPTIONS;
+      this.searchText = '';
+    }
+    const parts: string[] = [];
     if (outcome.added.length > 0) {
       let message: string = `已导入 ${outcome.added.length} 个节点`;
       if (outcome.duplicateCount > 0) {
         message += `，跳过 ${outcome.duplicateCount} 个重复节点`;
       }
-      this.showToast(message);
+      parts.push(message);
     } else if (outcome.duplicateCount > 0) {
-      this.showToast('所有节点均已存在');
-    } else {
+      parts.push('所有节点均已存在');
+    } else if (outcome.errors.length > 0 && subUrls.length === 0) {
       const reason: string = outcome.errors.length > 0 ? outcome.errors[0] : '无法识别的分享链接';
-      this.showToast(`导入失败: ${reason}`);
+      parts.push(`导入失败: ${reason}`);
     }
+    if (addedSubs > 0) {
+      parts.push(`已添加 ${addedSubs} 个订阅`);
+    }
+    if (failedSubs > 0) {
+      parts.push(`${failedSubs} 个订阅拉取失败` + (firstSubError.length > 0 ? `（${firstSubError}）` : ''));
+    }
+    if (duplicateSubs > 0) {
+      parts.push(`跳过 ${duplicateSubs} 个已存在的订阅`);
+    }
+    if (parts.length === 0) {
+      parts.push(importBusy && subUrls.length > 0 ? '订阅更新正在进行中，请稍后重试' : '没有可导入的内容');
+    }
+    this.showToast(parts.join('；'));
   }
 
   // ---------------------------------------------------------------------
@@ -815,6 +992,45 @@ struct Index {
     return true;
   }
 
+  private updateAllSubscriptions(): void {
+    if (this.subBusy) {
+      return;
+    }
+    if (this.subscriptions.length === 0) {
+      this.showToast('还没有订阅');
+      return;
+    }
+    this.runUpdateAllSubscriptions().catch(() => {
+      this.subBusy = false;
+      this.subBusyLabel = '';
+      this.showToast('更新订阅异常');
+    });
+  }
+
+  /** Updates every subscription sequentially and reports one summary toast. */
+  private async runUpdateAllSubscriptions(): Promise<void> {
+    const ids: string[] = this.subscriptions.map((item: V2Subscription) => item.id);
+    const total: number = ids.length;
+    let okCount: number = 0;
+    let failCount: number = 0;
+    this.subBusy = true;
+    for (let i = 0; i < total; i++) {
+      const sub: V2Subscription | undefined =
+        this.subscriptions.find((item: V2Subscription) => item.id === ids[i]);
+      const name: string = sub !== undefined ? sub.name : '';
+      this.subBusyLabel = `正在更新订阅（${i + 1}/${total}）：${name}`;
+      const ok: boolean = await this.performSubscriptionUpdate(ids[i], false);
+      if (ok) {
+        okCount++;
+      } else {
+        failCount++;
+      }
+    }
+    this.subBusy = false;
+    this.subBusyLabel = '';
+    this.showToast(`全部更新完成：成功 ${okCount}，失败 ${failCount}`);
+  }
+
   private openGroup(groupId: string): void {
     this.activeGroupId = groupId;
     this.activeTab = TAB_NODES;
@@ -931,6 +1147,7 @@ struct Index {
     this.setPerAppMode = source.perAppMode;
     this.setExcludedApps = source.excludedApps.join('\n');
     this.setIncludedApps = source.includedApps.join('\n');
+    this.setThemeMode = source.themeMode;
     const rules: RouteRule[] = [];
     for (let i = 0; i < source.rules.length; i++) {
       rules.push(cloneRule(source.rules[i]));
@@ -956,6 +1173,7 @@ struct Index {
     next.perAppMode = this.setPerAppMode;
     next.excludedApps = splitList(this.setExcludedApps);
     next.includedApps = splitList(this.setIncludedApps);
+    next.themeMode = this.setThemeMode;
     const rules: RouteRule[] = [];
     for (let i = 0; i < this.draftRules.length; i++) {
       rules.push(cloneRule(this.draftRules[i]));
@@ -995,7 +1213,115 @@ struct Index {
       this.ruleKind = value === 0 ? RULE_KIND_DOMAIN : (value === 1 ? RULE_KIND_IP : RULE_KIND_KEYWORD);
     } else if (group === 'action') {
       this.ruleAction = value === 0 ? RULE_ACTION_PROXY : (value === 1 ? RULE_ACTION_DIRECT : RULE_ACTION_BLOCK);
+    } else if (group === 'theme') {
+      this.setThemeMode = value === 0 ? THEME_SYSTEM : (value === 1 ? THEME_LIGHT : THEME_DARK);
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Export / backup / restore (clipboard based)
+  // ---------------------------------------------------------------------
+
+  private async exportAllShareLinks(): Promise<void> {
+    if (this.profiles.length === 0) {
+      this.showToast('没有可导出的节点');
+      return;
+    }
+    const links: string[] = [];
+    for (let i = 0; i < this.profiles.length; i++) {
+      const link: string = profileToShareLink(this.profiles[i]);
+      if (link.length > 0) {
+        links.push(link);
+      }
+    }
+    const text: string = joinExportLinks(links);
+    if (text.length === 0) {
+      this.showToast('没有可导出的节点');
+      return;
+    }
+    try {
+      await this.writeClipboardText(text);
+      this.showToast(`已复制 ${links.length} 个节点的分享链接`);
+    } catch (error) {
+      this.showToast('复制失败: ' + this.describeError(error as Object));
+    }
+  }
+
+  private async copyBackupJson(): Promise<void> {
+    const state: StoredState = new StoredState();
+    state.profiles = this.profiles;
+    state.subscriptions = this.subscriptions;
+    state.selectedGuid = this.selectedGuid;
+    state.activeGroupId = this.activeGroupId;
+    state.settings = this.settings;
+    try {
+      const json: string = buildBackupJson(state, Date.now());
+      await this.writeClipboardText(json);
+      this.showToast(`已复制备份到剪贴板（${this.profiles.length} 个节点，${this.subscriptions.length} 个订阅）`);
+    } catch (error) {
+      this.showToast('备份失败: ' + this.describeError(error as Object));
+    }
+  }
+
+  private async restoreFromClipboard(): Promise<void> {
+    try {
+      const text: string | null = await this.readClipboardText();
+      if (text === null) {
+        return;
+      }
+      if (text.trim().length === 0) {
+        this.showToast('剪贴板为空，没有可恢复的备份');
+        return;
+      }
+      const result: BackupParseResult = parseBackupJson(text);
+      if (!result.ok) {
+        this.showToast('恢复失败: ' + result.error);
+        return;
+      }
+      this.pendingRestore = result.payload;
+      this.confirmKind = CONFIRM_RESTORE;
+      this.confirmTargetId = '';
+      this.confirmText = `恢复备份将覆盖当前的 ${this.profiles.length} 个节点、${this.subscriptions.length} 个订阅和全部设置，是否继续？`;
+    } catch (error) {
+      this.showToast('读取剪贴板失败: ' + this.describeError(error as Object));
+    }
+  }
+
+  /**
+   * Replaces the in-memory state with a parsed backup and persists it. When
+   * saving fails every in-memory field (including the settings draft) is
+   * rolled back so the page keeps showing the previous data.
+   */
+  private async applyRestore(payload: BackupPayload): Promise<void> {
+    const oldProfiles: V2Profile[] = this.profiles;
+    const oldSubs: V2Subscription[] = this.subscriptions;
+    const oldSelected: string = this.selectedGuid;
+    const oldGroup: string = this.activeGroupId;
+    const oldSettings: AppSettings = this.settings;
+    const oldTab: number = this.activeTab;
+    this.profiles = payload.profiles;
+    this.subscriptions = payload.subscriptions;
+    this.selectedGuid = payload.selectedGuid;
+    this.activeGroupId = payload.activeGroupId;
+    this.settings = payload.settings;
+    this.applySettingsDraft(payload.settings);
+    this.ensureConsistentSelection();
+    this.ensureActiveGroup();
+    const ok: boolean = await this.persistState();
+    if (!ok) {
+      this.profiles = oldProfiles;
+      this.subscriptions = oldSubs;
+      this.selectedGuid = oldSelected;
+      this.activeGroupId = oldGroup;
+      this.settings = oldSettings;
+      this.applySettingsDraft(oldSettings);
+      this.activeTab = oldTab;
+      this.showToast('恢复失败，已保留原有数据');
+      return;
+    }
+    this.activeTab = TAB_NODES;
+    this.searchText = '';
+    this.showToast(`已恢复 ${payload.profiles.length} 个节点、${payload.subscriptions.length} 个订阅`);
   }
 
   private addDraftRule(): void {
@@ -1088,7 +1414,7 @@ struct Index {
       if (this.coreVersion.length > 0) {
         Text(`Xray ${this.coreVersion}`)
           .fontSize(12)
-          .fontColor('#D6E4FF')
+          .fontColor(this.theme().headerSub)
           .margin({ left: 8 })
       }
       Blank()
@@ -1096,7 +1422,7 @@ struct Index {
         Button($r('app.string.action_import'))
           .fontSize(14)
           .height(32)
-          .fontColor(COLOR_PRIMARY)
+          .fontColor(this.theme().primary)
           .backgroundColor('#FFFFFF')
           .onClick(() => {
             this.openImportPanel();
@@ -1106,7 +1432,7 @@ struct Index {
         Button('添加订阅')
           .fontSize(14)
           .height(32)
-          .fontColor(COLOR_PRIMARY)
+          .fontColor(this.theme().primary)
           .backgroundColor('#FFFFFF')
           .onClick(() => {
             this.openSubDialog();
@@ -1116,7 +1442,7 @@ struct Index {
         Button($r('app.string.action_clear'))
           .fontSize(14)
           .height(32)
-          .fontColor(COLOR_PRIMARY)
+          .fontColor(this.theme().primary)
           .backgroundColor('#FFFFFF')
           .onClick(() => {
             this.clearLog();
@@ -1125,7 +1451,7 @@ struct Index {
     }
     .width('100%')
     .padding({ left: 16, right: 16, top: 12, bottom: 12 })
-    .backgroundColor(COLOR_PRIMARY)
+    .backgroundColor(this.theme().primary)
   }
 
   @Builder
@@ -1137,12 +1463,12 @@ struct Index {
         Text(stateLabel(this.status.state))
           .fontSize(18)
           .fontWeight(FontWeight.Medium)
-          .fontColor(COLOR_TEXT)
+          .fontColor(this.theme().text)
         Blank()
         if (this.status.profileName.length > 0) {
           Text(this.status.profileName)
             .fontSize(13)
-            .fontColor(COLOR_SUBTEXT)
+            .fontColor(this.theme().subtext)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .constraintSize({ maxWidth: 170 })
@@ -1153,14 +1479,14 @@ struct Index {
       if (this.status.message.length > 0) {
         Text(this.status.message)
           .fontSize(13)
-          .fontColor(this.status.state === 'error' ? COLOR_DANGER : COLOR_SUBTEXT)
+          .fontColor(this.status.state === 'error' ? this.theme().danger : this.theme().subtext)
           .width('100%')
           .textAlign(TextAlign.Start)
       }
 
       Text(this.modeLabel())
         .fontSize(12)
-        .fontColor(COLOR_HINT)
+        .fontColor(this.theme().hint)
         .width('100%')
         .textAlign(TextAlign.Start)
 
@@ -1168,11 +1494,11 @@ struct Index {
         Column({ space: 2 }) {
           Text($r('app.string.upload_label'))
             .fontSize(12)
-            .fontColor(COLOR_HINT)
+            .fontColor(this.theme().hint)
           Text(formatBytes(this.status.uploadBytes))
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
-            .fontColor(COLOR_TEXT)
+            .fontColor(this.theme().text)
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -1180,11 +1506,11 @@ struct Index {
         Column({ space: 2 }) {
           Text($r('app.string.download_label'))
             .fontSize(12)
-            .fontColor(COLOR_HINT)
+            .fontColor(this.theme().hint)
           Text(formatBytes(this.status.downloadBytes))
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
-            .fontColor(COLOR_TEXT)
+            .fontColor(this.theme().text)
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -1196,14 +1522,14 @@ struct Index {
         .height(44)
         .fontSize(16)
         .fontColor('#FFFFFF')
-        .backgroundColor(this.isActive() ? COLOR_DANGER : COLOR_PRIMARY)
+        .backgroundColor(this.isActive() ? this.theme().danger : this.theme().primary)
         .enabled(!this.busy)
         .onClick(() => {
           this.onPrimaryClick();
         })
     }
     .padding(16)
-    .backgroundColor(COLOR_CARD)
+    .backgroundColor(this.theme().card)
     .borderRadius(16)
     .width('100%')
   }
@@ -1213,10 +1539,10 @@ struct Index {
     Text(label)
       .fontSize(15)
       .fontWeight(this.activeTab === tab ? FontWeight.Bold : FontWeight.Normal)
-      .fontColor(this.activeTab === tab ? COLOR_PRIMARY : COLOR_SUBTEXT)
+      .fontColor(this.activeTab === tab ? this.theme().primaryText : this.theme().subtext)
       .padding({ left: 14, right: 14, top: 8, bottom: 8 })
       .borderRadius(8)
-      .backgroundColor(this.activeTab === tab ? '#E8F0FF' : '#00FFFFFF')
+      .backgroundColor(this.activeTab === tab ? this.theme().primarySoft : '#00FFFFFF')
       .onClick(() => {
         this.activeTab = tab;
         if (tab === TAB_LOGS) {
@@ -1236,11 +1562,11 @@ struct Index {
       if (this.activeTab === TAB_NODES) {
         Text(`${this.profiles.length} 个节点`)
           .fontSize(12)
-          .fontColor(COLOR_HINT)
+          .fontColor(this.theme().hint)
       } else if (this.activeTab === TAB_SUBSCRIPTIONS) {
         Text(`${this.subscriptions.length} 个订阅`)
           .fontSize(12)
-          .fontColor(COLOR_HINT)
+          .fontColor(this.theme().hint)
       }
     }
     .width('100%')
@@ -1253,8 +1579,8 @@ struct Index {
     Text(`${chip.label}(${chip.count})`)
       .fontSize(13)
       .fontWeight(this.activeGroupId === chip.id ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.activeGroupId === chip.id ? '#FFFFFF' : COLOR_TEXT)
-      .backgroundColor(this.activeGroupId === chip.id ? COLOR_PRIMARY : COLOR_CARD)
+      .fontColor(this.activeGroupId === chip.id ? '#FFFFFF' : this.theme().text)
+      .backgroundColor(this.activeGroupId === chip.id ? this.theme().primary : this.theme().card)
       .padding({ left: 12, right: 12, top: 6, bottom: 6 })
       .borderRadius(14)
       .maxLines(1)
@@ -1288,11 +1614,11 @@ struct Index {
   sortChip(label: string, mode: number) {
     Text(label)
       .fontSize(13)
-      .fontColor(this.sortMode === mode ? COLOR_PRIMARY : COLOR_SUBTEXT)
+      .fontColor(this.sortMode === mode ? this.theme().primaryText : this.theme().subtext)
       .fontWeight(this.sortMode === mode ? FontWeight.Medium : FontWeight.Normal)
       .padding({ left: 10, right: 10, top: 5, bottom: 5 })
       .borderRadius(12)
-      .backgroundColor(this.sortMode === mode ? '#E8F0FF' : COLOR_CARD)
+      .backgroundColor(this.sortMode === mode ? this.theme().primarySoft : this.theme().card)
       .onClick(() => {
         this.sortMode = mode;
       })
@@ -1304,7 +1630,7 @@ struct Index {
       Search({ value: this.searchText, placeholder: '搜索节点名称或地址' })
         .width('100%')
         .height(38)
-        .backgroundColor(COLOR_CARD)
+        .backgroundColor(this.theme().card)
         .placeholderFont({ size: 13 })
         .textFont({ size: 13 })
         .onChange((value: string) => {
@@ -1313,7 +1639,7 @@ struct Index {
       Row({ space: 6 }) {
         Text('排序')
           .fontSize(12)
-          .fontColor(COLOR_HINT)
+          .fontColor(this.theme().hint)
         this.sortChip('默认', SORT_DEFAULT)
         this.sortChip('名称', SORT_NAME)
         this.sortChip('延迟', SORT_DELAY)
@@ -1321,14 +1647,14 @@ struct Index {
         if (this.testing) {
           Text(this.testProgress)
             .fontSize(12)
-            .fontColor(COLOR_WARNING)
+            .fontColor(this.theme().warning)
         } else {
           Button('测速')
             .type(ButtonType.Capsule)
             .fontSize(13)
             .height(30)
             .fontColor('#FFFFFF')
-            .backgroundColor(COLOR_PRIMARY)
+            .backgroundColor(this.theme().primary)
             .onClick(() => {
               this.testAllVisible();
             })
@@ -1354,14 +1680,14 @@ struct Index {
         Text(item.name)
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
-          .fontColor(COLOR_TEXT)
+          .fontColor(this.theme().text)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
           .textAlign(TextAlign.Start)
         Text(profileSummary(item))
           .fontSize(12)
-          .fontColor(COLOR_HINT)
+          .fontColor(this.theme().hint)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -1378,13 +1704,13 @@ struct Index {
       }
       Text('⋯')
         .fontSize(20)
-        .fontColor(COLOR_SUBTEXT)
+        .fontColor(this.theme().subtext)
         .padding({ left: 8, right: 8, top: 4, bottom: 4 })
         .bindMenu(this.nodeMenu(item))
     }
     .padding(12)
     .width('100%')
-    .backgroundColor(item.guid === this.selectedGuid ? '#EEF4FF' : COLOR_CARD)
+    .backgroundColor(item.guid === this.selectedGuid ? this.theme().selectedBg : this.theme().card)
     .borderRadius(12)
   }
 
@@ -1398,17 +1724,17 @@ struct Index {
           if (this.profiles.length === 0) {
             Text($r('app.string.empty_nodes'))
               .fontSize(14)
-              .fontColor(COLOR_HINT)
+              .fontColor(this.theme().hint)
               .textAlign(TextAlign.Center)
             Text('可以在「订阅」中添加订阅地址，或点击右上角「导入」粘贴分享链接')
               .fontSize(12)
-              .fontColor(COLOR_HINT)
+              .fontColor(this.theme().hint)
               .textAlign(TextAlign.Center)
               .padding({ left: 24, right: 24 })
           } else {
             Text(this.searchText.trim().length > 0 ? '没有匹配的节点' : '该分组暂无节点')
               .fontSize(14)
-              .fontColor(COLOR_HINT)
+              .fontColor(this.theme().hint)
               .textAlign(TextAlign.Center)
           }
         }
@@ -1443,19 +1769,19 @@ struct Index {
         Text(sub.name)
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
-          .fontColor(COLOR_TEXT)
+          .fontColor(this.theme().text)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
         Text(`${this.nodeCountOfSubscription(sub.id)} 个节点`)
           .fontSize(12)
-          .fontColor(COLOR_HINT)
+          .fontColor(this.theme().hint)
       }
       .width('100%')
 
       Text(sub.url)
         .fontSize(12)
-        .fontColor(COLOR_HINT)
+        .fontColor(this.theme().hint)
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
@@ -1463,7 +1789,7 @@ struct Index {
 
       Text(`最近更新：${formatTimestamp(sub.updatedAt)}`)
         .fontSize(12)
-        .fontColor(COLOR_SUBTEXT)
+        .fontColor(this.theme().subtext)
         .width('100%')
         .textAlign(TextAlign.Start)
 
@@ -1471,33 +1797,42 @@ struct Index {
         Text(`流量：已用 ${formatBytes(sub.upload + sub.download)} / 总量 ${formatBytes(sub.total)}` +
           (sub.expire > 0 ? ` · 到期 ${formatDay(sub.expire)}` : ''))
           .fontSize(12)
-          .fontColor(COLOR_SUBTEXT)
+          .fontColor(this.theme().subtext)
           .width('100%')
           .textAlign(TextAlign.Start)
       }
       if (sub.lastError.length > 0) {
         Text(`上次更新失败：${sub.lastError}`)
           .fontSize(12)
-          .fontColor(COLOR_DANGER)
+          .fontColor(this.theme().danger)
           .width('100%')
           .textAlign(TextAlign.Start)
       }
 
-      Row({ space: 8 }) {
+      Row({ space: 6 }) {
         Button('查看节点')
           .fontSize(13)
           .height(32)
-          .fontColor(COLOR_PRIMARY)
-          .backgroundColor('#E8F0FF')
+          .fontColor(this.theme().primaryText)
+          .backgroundColor(this.theme().primarySoft)
           .onClick(() => {
             this.openGroup(sub.id);
           })
         Blank()
+        Button('重命名')
+          .fontSize(13)
+          .height(32)
+          .fontColor(this.theme().primaryText)
+          .backgroundColor(this.theme().primarySoft)
+          .enabled(!this.subBusy)
+          .onClick(() => {
+            this.openSubRenameDialog(sub.id);
+          })
         Button(this.subBusy ? '更新中' : '更新')
           .fontSize(13)
           .height(32)
           .fontColor('#FFFFFF')
-          .backgroundColor(COLOR_PRIMARY)
+          .backgroundColor(this.theme().primary)
           .enabled(!this.subBusy)
           .onClick(() => {
             this.updateSubscriptionById(sub.id);
@@ -1506,7 +1841,7 @@ struct Index {
           .fontSize(13)
           .height(32)
           .fontColor('#FFFFFF')
-          .backgroundColor('#F54A45')
+          .backgroundColor(this.theme().danger)
           .enabled(!this.subBusy)
           .onClick(() => {
             this.askDeleteSubscription(sub.id);
@@ -1517,7 +1852,7 @@ struct Index {
     }
     .padding(12)
     .width('100%')
-    .backgroundColor(COLOR_CARD)
+    .backgroundColor(this.theme().card)
     .borderRadius(12)
   }
 
@@ -1529,10 +1864,10 @@ struct Index {
           LoadingProgress()
             .width(18)
             .height(18)
-            .color(COLOR_PRIMARY)
+            .color(this.theme().primaryText)
           Text(this.subBusyLabel)
             .fontSize(13)
-            .fontColor(COLOR_SUBTEXT)
+            .fontColor(this.theme().subtext)
         }
         .width('100%')
         .padding({ left: 4, right: 4 })
@@ -1541,17 +1876,17 @@ struct Index {
         Column({ space: 10 }) {
           Text('还没有订阅')
             .fontSize(14)
-            .fontColor(COLOR_HINT)
+            .fontColor(this.theme().hint)
           Text('点击右上角「添加订阅」，填入订阅地址即可拉取节点')
             .fontSize(12)
-            .fontColor(COLOR_HINT)
+            .fontColor(this.theme().hint)
             .textAlign(TextAlign.Center)
             .padding({ left: 24, right: 24 })
           Button('添加订阅')
             .fontSize(14)
             .height(36)
             .fontColor('#FFFFFF')
-            .backgroundColor(COLOR_PRIMARY)
+            .backgroundColor(this.theme().primary)
             .onClick(() => {
               this.openSubDialog();
             })
@@ -1561,6 +1896,24 @@ struct Index {
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
       } else {
+        Row({ space: 8 }) {
+          Text(`共 ${this.subscriptions.length} 个订阅`)
+            .fontSize(13)
+            .fontColor(this.theme().subtext)
+          Blank()
+          Button(this.subBusy ? '更新中…' : '全部更新')
+            .fontSize(13)
+            .height(30)
+            .fontColor('#FFFFFF')
+            .backgroundColor(this.theme().primary)
+            .enabled(!this.subBusy)
+            .onClick(() => {
+              this.updateAllSubscriptions();
+            })
+        }
+        .width('100%')
+        .padding({ left: 4, right: 4 })
+
         List({ space: 8 }) {
           ForEach(this.subscriptions, (sub: V2Subscription) => {
             ListItem() {
@@ -1588,7 +1941,7 @@ struct Index {
       Text(this.logText.length > 0 ? this.logText : '暂无日志')
         .fontSize(12)
         .fontFamily('monospace')
-        .fontColor(COLOR_TEXT)
+        .fontColor(this.theme().text)
         .width('100%')
         .textAlign(TextAlign.Start)
         .copyOption(CopyOptions.LocalDevice)
@@ -1596,7 +1949,7 @@ struct Index {
     .width('100%')
     .layoutWeight(1)
     .padding(12)
-    .backgroundColor(COLOR_CARD)
+    .backgroundColor(this.theme().card)
     .borderRadius(12)
     .align(Alignment.TopStart)
   }
@@ -1609,28 +1962,46 @@ struct Index {
       Text($r('app.string.import_title'))
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
-        .fontColor(COLOR_TEXT)
+        .fontColor(this.theme().text)
         .width('100%')
         .textAlign(TextAlign.Start)
       Text($r('app.string.import_hint'))
         .fontSize(12)
-        .fontColor(COLOR_SUBTEXT)
+        .fontColor(this.theme().subtext)
         .width('100%')
         .textAlign(TextAlign.Start)
       TextArea({ text: this.importText, placeholder: $r('app.string.import_placeholder') })
         .width('100%')
         .height(200)
         .fontSize(13)
-        .backgroundColor('#F7F8FA')
+        .backgroundColor(this.theme().inputBg)
+        .fontColor(this.theme().text)
+        .placeholderColor(this.theme().hint)
         .onChange((value: string) => {
           this.importText = value;
         })
+      Row() {
+        Button('从剪贴板粘贴')
+          .fontSize(13)
+          .height(34)
+          .fontColor(this.theme().primaryText)
+          .backgroundColor(this.theme().primarySoft)
+          .onClick(() => {
+            this.pasteClipboardToImport();
+          })
+        Blank()
+        Text('支持分享链接与 http(s) 订阅地址混合导入')
+          .fontSize(11)
+          .fontColor(this.theme().hint)
+      }
+      .width('100%')
+
       Row({ space: 12 }) {
         Button($r('app.string.action_cancel'))
           .layoutWeight(1)
           .height(42)
-          .fontColor(COLOR_SUBTEXT)
-          .backgroundColor('#F2F3F5')
+          .fontColor(this.theme().subtext)
+          .backgroundColor(this.theme().chipBg)
           .onClick(() => {
             this.closeImportPanel();
           })
@@ -1638,7 +2009,7 @@ struct Index {
           .layoutWeight(1)
           .height(42)
           .fontColor('#FFFFFF')
-          .backgroundColor(COLOR_PRIMARY)
+          .backgroundColor(this.theme().primary)
           .onClick(() => {
             this.confirmImport();
           })
@@ -1647,7 +2018,7 @@ struct Index {
     }
     .width('90%')
     .padding(16)
-    .backgroundColor(COLOR_CARD)
+    .backgroundColor(this.theme().card)
     .borderRadius(16)
     .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
     .onClick(() => {
@@ -1661,19 +2032,21 @@ struct Index {
       Text('添加订阅')
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
-        .fontColor(COLOR_TEXT)
+        .fontColor(this.theme().text)
         .width('100%')
         .textAlign(TextAlign.Start)
       Text('支持 v2rayNG 分享链接、base64 订阅内容、Clash YAML 与 Xray JSON')
         .fontSize(12)
-        .fontColor(COLOR_SUBTEXT)
+        .fontColor(this.theme().subtext)
         .width('100%')
         .textAlign(TextAlign.Start)
       TextInput({ text: this.subNameInput, placeholder: '名称（可选，默认使用域名）' })
         .width('100%')
         .height(42)
         .fontSize(14)
-        .backgroundColor('#F7F8FA')
+        .backgroundColor(this.theme().inputBg)
+        .fontColor(this.theme().text)
+        .placeholderColor(this.theme().hint)
         .enabled(!this.subBusy)
         .onChange((value: string) => {
           this.subNameInput = value;
@@ -1682,7 +2055,9 @@ struct Index {
         .width('100%')
         .height(42)
         .fontSize(14)
-        .backgroundColor('#F7F8FA')
+        .backgroundColor(this.theme().inputBg)
+        .fontColor(this.theme().text)
+        .placeholderColor(this.theme().hint)
         .enabled(!this.subBusy)
         .onChange((value: string) => {
           this.subUrlInput = value;
@@ -1692,10 +2067,10 @@ struct Index {
           LoadingProgress()
             .width(18)
             .height(18)
-            .color(COLOR_PRIMARY)
+            .color(this.theme().primaryText)
           Text(this.subBusyLabel)
             .fontSize(13)
-            .fontColor(COLOR_SUBTEXT)
+            .fontColor(this.theme().subtext)
         }
         .width('100%')
       }
@@ -1703,8 +2078,8 @@ struct Index {
         Button($r('app.string.action_cancel'))
           .layoutWeight(1)
           .height(42)
-          .fontColor(COLOR_SUBTEXT)
-          .backgroundColor('#F2F3F5')
+          .fontColor(this.theme().subtext)
+          .backgroundColor(this.theme().chipBg)
           .enabled(!this.subBusy)
           .onClick(() => {
             this.showSubDialog = false;
@@ -1713,7 +2088,7 @@ struct Index {
           .layoutWeight(1)
           .height(42)
           .fontColor('#FFFFFF')
-          .backgroundColor(COLOR_PRIMARY)
+          .backgroundColor(this.theme().primary)
           .enabled(!this.subBusy)
           .onClick(() => {
             this.confirmAddSubscription();
@@ -1723,7 +2098,7 @@ struct Index {
     }
     .width('90%')
     .padding(16)
-    .backgroundColor(COLOR_CARD)
+    .backgroundColor(this.theme().card)
     .borderRadius(16)
     .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
     .onClick(() => {
@@ -1734,17 +2109,19 @@ struct Index {
   @Builder
   renameDialogPanel() {
     Column({ space: 12 }) {
-      Text('重命名节点')
+      Text(this.renameIsSubscription ? '重命名订阅' : '重命名节点')
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
-        .fontColor(COLOR_TEXT)
+        .fontColor(this.theme().text)
         .width('100%')
         .textAlign(TextAlign.Start)
-      TextInput({ text: this.renameInput, placeholder: '节点名称' })
+      TextInput({ text: this.renameInput, placeholder: this.renameIsSubscription ? '订阅名称' : '节点名称' })
         .width('100%')
         .height(42)
         .fontSize(14)
-        .backgroundColor('#F7F8FA')
+        .backgroundColor(this.theme().inputBg)
+        .fontColor(this.theme().text)
+        .placeholderColor(this.theme().hint)
         .onChange((value: string) => {
           this.renameInput = value;
         })
@@ -1752,8 +2129,8 @@ struct Index {
         Button($r('app.string.action_cancel'))
           .layoutWeight(1)
           .height(42)
-          .fontColor(COLOR_SUBTEXT)
-          .backgroundColor('#F2F3F5')
+          .fontColor(this.theme().subtext)
+          .backgroundColor(this.theme().chipBg)
           .onClick(() => {
             this.showRename = false;
           })
@@ -1761,7 +2138,7 @@ struct Index {
           .layoutWeight(1)
           .height(42)
           .fontColor('#FFFFFF')
-          .backgroundColor(COLOR_PRIMARY)
+          .backgroundColor(this.theme().primary)
           .onClick(() => {
             this.confirmRename();
           })
@@ -1770,7 +2147,7 @@ struct Index {
     }
     .width('90%')
     .padding(16)
-    .backgroundColor(COLOR_CARD)
+    .backgroundColor(this.theme().card)
     .borderRadius(16)
     .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
     .onClick(() => {
@@ -1781,33 +2158,34 @@ struct Index {
   @Builder
   confirmDialogPanel() {
     Column({ space: 14 }) {
-      Text('确认删除')
+      Text(this.confirmKind === CONFIRM_RESTORE ? '确认恢复备份' : '确认删除')
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
-        .fontColor(COLOR_TEXT)
+        .fontColor(this.theme().text)
         .width('100%')
         .textAlign(TextAlign.Start)
       Text(this.confirmText)
         .fontSize(14)
-        .fontColor(COLOR_SUBTEXT)
+        .fontColor(this.theme().subtext)
         .width('100%')
         .textAlign(TextAlign.Start)
       Row({ space: 12 }) {
         Button($r('app.string.action_cancel'))
           .layoutWeight(1)
           .height(42)
-          .fontColor(COLOR_SUBTEXT)
-          .backgroundColor('#F2F3F5')
+          .fontColor(this.theme().subtext)
+          .backgroundColor(this.theme().chipBg)
           .onClick(() => {
             this.confirmKind = '';
             this.confirmTargetId = '';
             this.confirmText = '';
+            this.pendingRestore = null;
           })
-        Button('删除')
+        Button(this.confirmKind === CONFIRM_RESTORE ? '恢复' : '删除')
           .layoutWeight(1)
           .height(42)
           .fontColor('#FFFFFF')
-          .backgroundColor(COLOR_DANGER)
+          .backgroundColor(this.confirmKind === CONFIRM_RESTORE ? this.theme().primary : this.theme().danger)
           .onClick(() => {
             this.confirmDelete();
           })
@@ -1816,7 +2194,7 @@ struct Index {
     }
     .width('90%')
     .padding(16)
-    .backgroundColor(COLOR_CARD)
+    .backgroundColor(this.theme().card)
     .borderRadius(16)
     .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
     .onClick(() => {
@@ -1831,8 +2209,8 @@ struct Index {
     Text(label)
       .fontSize(12)
       .fontWeight(selected ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(selected ? '#FFFFFF' : COLOR_TEXT)
-      .backgroundColor(selected ? COLOR_PRIMARY : '#F2F3F5')
+      .fontColor(selected ? '#FFFFFF' : this.theme().text)
+      .backgroundColor(selected ? this.theme().primary : this.theme().chipBg)
       .padding({ left: 10, right: 10, top: 6, bottom: 6 })
       .borderRadius(14)
       .onClick(() => {
@@ -1845,7 +2223,7 @@ struct Index {
     Text(title)
       .fontSize(15)
       .fontWeight(FontWeight.Bold)
-      .fontColor(COLOR_TEXT)
+      .fontColor(this.theme().text)
       .width('100%')
       .textAlign(TextAlign.Start)
   }
@@ -1854,7 +2232,7 @@ struct Index {
   settingsHint(text: string) {
     Text(text)
       .fontSize(12)
-      .fontColor(COLOR_SUBTEXT)
+      .fontColor(this.theme().subtext)
       .width('100%')
       .textAlign(TextAlign.Start)
   }
@@ -1867,11 +2245,27 @@ struct Index {
           if (this.isActive()) {
             Text('当前连接运行中，修改将在下次连接时生效。')
               .fontSize(12)
-              .fontColor(COLOR_WARNING)
+              .fontColor(this.theme().warning)
               .width('100%')
               .textAlign(TextAlign.Start)
               .padding({ left: 4, right: 4 })
           }
+
+          // 0. Appearance (theme)
+          Column({ space: 8 }) {
+            this.settingsCardTitle('外观')
+            Row({ space: 6 }) {
+              this.choiceChip('跟随系统', this.setThemeMode === THEME_SYSTEM, 'theme', 0)
+              this.choiceChip('浅色', this.setThemeMode === THEME_LIGHT, 'theme', 1)
+              this.choiceChip('深色', this.setThemeMode === THEME_DARK, 'theme', 2)
+            }
+            .width('100%')
+            this.settingsHint('选择后立即预览，「保存设置」后持久化；跟随系统时随设备的深浅色模式切换。')
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor(this.theme().card)
+          .borderRadius(12)
 
           // 1. Connection mode
           Column({ space: 8 }) {
@@ -1888,7 +2282,7 @@ struct Index {
           }
           .width('100%')
           .padding(12)
-          .backgroundColor(COLOR_CARD)
+          .backgroundColor(this.theme().card)
           .borderRadius(12)
 
           // 2. Routing
@@ -1898,10 +2292,10 @@ struct Index {
               Column({ space: 2 }) {
                 Text('绕过局域网与私有地址')
                   .fontSize(13)
-                  .fontColor(COLOR_TEXT)
+                  .fontColor(this.theme().text)
                 Text('内置规则：10/8、172.16/12、192.168/16、127/8、169.254/16、100.64/10、224/4 → 直连')
                   .fontSize(11)
-                  .fontColor(COLOR_HINT)
+                  .fontColor(this.theme().hint)
                   .width('100%')
                   .textAlign(TextAlign.Start)
               }
@@ -1909,7 +2303,7 @@ struct Index {
               .alignItems(HorizontalAlign.Start)
 
               Toggle({ type: ToggleType.Switch, isOn: this.setBypassLan })
-                .selectedColor(COLOR_PRIMARY)
+                .selectedColor(this.theme().primary)
                 .onChange((isOn: boolean) => {
                   this.setBypassLan = isOn;
                 })
@@ -1919,7 +2313,7 @@ struct Index {
 
             Text('域名解析策略')
               .fontSize(13)
-              .fontColor(COLOR_TEXT)
+              .fontColor(this.theme().text)
               .width('100%')
               .textAlign(TextAlign.Start)
             Row({ space: 6 }) {
@@ -1933,14 +2327,14 @@ struct Index {
             Row({ space: 6 }) {
               Text('自定义规则')
                 .fontSize(13)
-                .fontColor(COLOR_TEXT)
+                .fontColor(this.theme().text)
               Text('（从上到下优先匹配）')
                 .fontSize(11)
-                .fontColor(COLOR_HINT)
+                .fontColor(this.theme().hint)
               Blank()
               Text(`${this.draftRules.length}/${ROUTE_RULE_MAX}`)
                 .fontSize(11)
-                .fontColor(COLOR_HINT)
+                .fontColor(this.theme().hint)
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
@@ -1948,7 +2342,7 @@ struct Index {
             if (this.draftRules.length === 0) {
               Text('暂无自定义规则')
                 .fontSize(12)
-                .fontColor(COLOR_HINT)
+                .fontColor(this.theme().hint)
                 .width('100%')
                 .textAlign(TextAlign.Start)
             }
@@ -1956,23 +2350,23 @@ struct Index {
               Row({ space: 6 }) {
                 Text(`${this.ruleKindLabel(rule.kind)} · ${rule.value}`)
                   .fontSize(12)
-                  .fontColor(COLOR_TEXT)
+                  .fontColor(this.theme().text)
                   .layoutWeight(1)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .textAlign(TextAlign.Start)
                 Text(this.ruleActionLabel(rule.action))
                   .fontSize(11)
-                  .fontColor(COLOR_PRIMARY)
+                  .fontColor(this.theme().primaryText)
                   .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                  .backgroundColor('#E8F0FF')
+                  .backgroundColor(this.theme().primarySoft)
                   .borderRadius(8)
                 Button('删除')
                   .type(ButtonType.Capsule)
                   .fontSize(11)
                   .height(26)
-                  .fontColor(COLOR_DANGER)
-                  .backgroundColor('#FDECE8')
+                  .fontColor(this.theme().danger)
+                  .backgroundColor(this.theme().dangerSoft)
                   .onClick(() => {
                     this.removeDraftRule(rule.id);
                   })
@@ -1983,7 +2377,7 @@ struct Index {
 
             Text('新增规则')
               .fontSize(12)
-              .fontColor(COLOR_SUBTEXT)
+              .fontColor(this.theme().subtext)
               .width('100%')
               .textAlign(TextAlign.Start)
             Row({ space: 6 }) {
@@ -2003,7 +2397,9 @@ struct Index {
                 .layoutWeight(1)
                 .height(36)
                 .fontSize(12)
-                .backgroundColor('#F7F8FA')
+                .backgroundColor(this.theme().inputBg)
+                .fontColor(this.theme().text)
+                .placeholderColor(this.theme().hint)
                 .onChange((value: string) => {
                   this.ruleValue = value;
                 })
@@ -2012,7 +2408,7 @@ struct Index {
                 .fontSize(12)
                 .height(32)
                 .fontColor('#FFFFFF')
-                .backgroundColor(COLOR_PRIMARY)
+                .backgroundColor(this.theme().primary)
                 .onClick(() => {
                   this.addDraftRule();
                 })
@@ -2023,7 +2419,7 @@ struct Index {
           }
           .width('100%')
           .padding(12)
-          .backgroundColor(COLOR_CARD)
+          .backgroundColor(this.theme().card)
           .borderRadius(12)
 
           // 3. DNS
@@ -2032,13 +2428,15 @@ struct Index {
             Row({ space: 8 }) {
               Text('DNS 服务器')
                 .fontSize(13)
-                .fontColor(COLOR_TEXT)
+                .fontColor(this.theme().text)
                 .layoutWeight(1)
               TextInput({ text: this.setDnsServer, placeholder: '1.1.1.1' })
                 .width(170)
                 .height(36)
                 .fontSize(13)
-                .backgroundColor('#F7F8FA')
+                .backgroundColor(this.theme().inputBg)
+                .fontColor(this.theme().text)
+                .placeholderColor(this.theme().hint)
                 .onChange((value: string) => {
                   this.setDnsServer = value;
                 })
@@ -2049,7 +2447,7 @@ struct Index {
           }
           .width('100%')
           .padding(12)
-          .backgroundColor(COLOR_CARD)
+          .backgroundColor(this.theme().card)
           .borderRadius(12)
 
           // 4. Sniffing
@@ -2058,10 +2456,10 @@ struct Index {
               Column({ space: 2 }) {
                 Text('域名嗅探')
                   .fontSize(13)
-                  .fontColor(COLOR_TEXT)
+                  .fontColor(this.theme().text)
                 Text('从 TLS / HTTP / QUIC 握手中提取域名')
                   .fontSize(11)
-                  .fontColor(COLOR_HINT)
+                  .fontColor(this.theme().hint)
                   .width('100%')
                   .textAlign(TextAlign.Start)
               }
@@ -2069,7 +2467,7 @@ struct Index {
               .alignItems(HorizontalAlign.Start)
 
               Toggle({ type: ToggleType.Switch, isOn: this.setSniffing })
-                .selectedColor(COLOR_PRIMARY)
+                .selectedColor(this.theme().primary)
                 .onChange((isOn: boolean) => {
                   this.setSniffing = isOn;
                 })
@@ -2081,10 +2479,10 @@ struct Index {
                 Column({ space: 2 }) {
                   Text('仅用于路由（routeOnly）')
                     .fontSize(13)
-                    .fontColor(COLOR_TEXT)
+                    .fontColor(this.theme().text)
                   Text('开启后只把嗅探到的域名用于路由匹配，不替换出站目标地址')
                     .fontSize(11)
-                    .fontColor(COLOR_HINT)
+                    .fontColor(this.theme().hint)
                     .width('100%')
                     .textAlign(TextAlign.Start)
                 }
@@ -2092,7 +2490,7 @@ struct Index {
                 .alignItems(HorizontalAlign.Start)
 
                 Toggle({ type: ToggleType.Switch, isOn: this.setSniffRouteOnly })
-                  .selectedColor(COLOR_PRIMARY)
+                  .selectedColor(this.theme().primary)
                   .onChange((isOn: boolean) => {
                     this.setSniffRouteOnly = isOn;
                   })
@@ -2103,7 +2501,7 @@ struct Index {
           }
           .width('100%')
           .padding(12)
-          .backgroundColor(COLOR_CARD)
+          .backgroundColor(this.theme().card)
           .borderRadius(12)
 
           // 5. MUX
@@ -2111,11 +2509,11 @@ struct Index {
             Row({ space: 8 }) {
               Text('启用 MUX 多路复用')
                 .fontSize(13)
-                .fontColor(COLOR_TEXT)
+                .fontColor(this.theme().text)
                 .layoutWeight(1)
                 .textAlign(TextAlign.Start)
               Toggle({ type: ToggleType.Switch, isOn: this.setMuxEnabled })
-                .selectedColor(COLOR_PRIMARY)
+                .selectedColor(this.theme().primary)
                 .onChange((isOn: boolean) => {
                   this.setMuxEnabled = isOn;
                 })
@@ -2126,14 +2524,16 @@ struct Index {
               Row({ space: 8 }) {
                 Text('并发数')
                   .fontSize(13)
-                  .fontColor(COLOR_TEXT)
+                  .fontColor(this.theme().text)
                   .layoutWeight(1)
                 TextInput({ text: this.setMuxConcurrency })
                   .type(InputType.Number)
                   .width(110)
                   .height(36)
                   .fontSize(13)
-                  .backgroundColor('#F7F8FA')
+                  .backgroundColor(this.theme().inputBg)
+                  .fontColor(this.theme().text)
+                  .placeholderColor(this.theme().hint)
                   .onChange((value: string) => {
                     this.setMuxConcurrency = value;
                   })
@@ -2145,7 +2545,7 @@ struct Index {
           }
           .width('100%')
           .padding(12)
-          .backgroundColor(COLOR_CARD)
+          .backgroundColor(this.theme().card)
           .borderRadius(12)
 
           // 6. MTU
@@ -2153,7 +2553,7 @@ struct Index {
             Row({ space: 8 }) {
               Text('TUN MTU')
                 .fontSize(13)
-                .fontColor(COLOR_TEXT)
+                .fontColor(this.theme().text)
                 .layoutWeight(1)
                 .textAlign(TextAlign.Start)
               TextInput({ text: this.setMtu })
@@ -2161,7 +2561,9 @@ struct Index {
                 .width(110)
                 .height(36)
                 .fontSize(13)
-                .backgroundColor('#F7F8FA')
+                .backgroundColor(this.theme().inputBg)
+                .fontColor(this.theme().text)
+                .placeholderColor(this.theme().hint)
                 .onChange((value: string) => {
                   this.setMtu = value;
                 })
@@ -2172,7 +2574,7 @@ struct Index {
           }
           .width('100%')
           .padding(12)
-          .backgroundColor(COLOR_CARD)
+          .backgroundColor(this.theme().card)
           .borderRadius(12)
 
           // 7. Per-app proxy
@@ -2190,7 +2592,9 @@ struct Index {
                 .width('100%')
                 .height(76)
                 .fontSize(12)
-                .backgroundColor('#F7F8FA')
+                .backgroundColor(this.theme().inputBg)
+                .fontColor(this.theme().text)
+                .placeholderColor(this.theme().hint)
                 .onChange((value: string) => {
                   this.setExcludedApps = value;
                 })
@@ -2200,7 +2604,9 @@ struct Index {
                 .width('100%')
                 .height(76)
                 .fontSize(12)
-                .backgroundColor('#F7F8FA')
+                .backgroundColor(this.theme().inputBg)
+                .fontColor(this.theme().text)
+                .placeholderColor(this.theme().hint)
                 .onChange((value: string) => {
                   this.setIncludedApps = value;
                 })
@@ -2209,7 +2615,48 @@ struct Index {
           }
           .width('100%')
           .padding(12)
-          .backgroundColor(COLOR_CARD)
+          .backgroundColor(this.theme().card)
+          .borderRadius(12)
+
+          // 8. Export and backup
+          Column({ space: 8 }) {
+            this.settingsCardTitle('导出与备份')
+            this.settingsHint('「导出节点链接」把全部节点还原为分享链接文本；备份包含全部节点、订阅、当前选择和设置（含服务器配置，请妥善保管）。两者都会写入系统剪贴板。')
+            Row({ space: 8 }) {
+              Button('导出节点链接')
+                .layoutWeight(1)
+                .height(36)
+                .fontSize(13)
+                .fontColor(this.theme().primaryText)
+                .backgroundColor(this.theme().primarySoft)
+                .onClick(() => {
+                  this.exportAllShareLinks();
+                })
+              Button('备份到剪贴板')
+                .layoutWeight(1)
+                .height(36)
+                .fontSize(13)
+                .fontColor(this.theme().primaryText)
+                .backgroundColor(this.theme().primarySoft)
+                .onClick(() => {
+                  this.copyBackupJson();
+                })
+            }
+            .width('100%')
+
+            Button('从剪贴板恢复备份')
+              .width('100%')
+              .height(36)
+              .fontSize(13)
+              .fontColor('#FFFFFF')
+              .backgroundColor(this.theme().primary)
+              .onClick(() => {
+                this.restoreFromClipboard();
+              })
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor(this.theme().card)
           .borderRadius(12)
         }
         .width('100%')
@@ -2226,8 +2673,8 @@ struct Index {
           .layoutWeight(1)
           .height(42)
           .fontSize(15)
-          .fontColor(COLOR_SUBTEXT)
-          .backgroundColor(COLOR_CARD)
+          .fontColor(this.theme().subtext)
+          .backgroundColor(this.theme().card)
           .onClick(() => {
             this.resetSettingsDraft();
           })
@@ -2236,7 +2683,7 @@ struct Index {
           .height(42)
           .fontSize(15)
           .fontColor('#FFFFFF')
-          .backgroundColor(COLOR_PRIMARY)
+          .backgroundColor(this.theme().primary)
           .onClick(() => {
             this.saveSettingsDraft().catch(() => {
               this.showToast('保存设置失败');
@@ -2272,7 +2719,7 @@ struct Index {
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(COLOR_BG)
+      .backgroundColor(this.theme().bg)
 
       if (this.showImport) {
         Stack() {
