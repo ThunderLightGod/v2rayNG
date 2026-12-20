@@ -1,5 +1,5 @@
 # Cross-compiles entry/src/main/cpp/tun2socks_adapter into
-# entry/src/main/cpp/prebuilt/arm64-v8a/libtun2socks.so with an ohos-go toolchain.
+# entry/src/main/cpp/prebuilt/<Abi>/libtun2socks.so with an ohos-go toolchain.
 #
 # The go module cache is read-only, so gVisor is copied to $Toolchain\work and
 # patched there: HarmonyOS VPN file descriptors reject Fstat, which makes
@@ -7,23 +7,28 @@
 # the generic non-socket Readv dispatcher. The temporary `replace` directive in
 # the adapter's go.mod is removed again in the finally block.
 param(
-  [string]$Toolchain = 'D:\HarmonyOS\toolchains'
+  [string]$Toolchain = 'D:\HarmonyOS\toolchains',
+  [ValidateSet('arm64-v8a', 'x86_64')]
+  [string]$Abi = 'arm64-v8a'
 )
 $ErrorActionPreference = 'Continue'
 $tool = $Toolchain
+$goarch = if ($Abi -eq 'x86_64') { 'amd64' } else { 'arm64' }
+$ccSuffix = if ($Abi -eq 'x86_64') { "ohos-clang-$Abi.bat" } else { 'ohos-clang.bat' }
+$cxxSuffix = if ($Abi -eq 'x86_64') { "ohos-clangxx-$Abi.bat" } else { 'ohos-clangxx.bat' }
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $adapter = Join-Path $repoRoot 'entry\src\main\cpp\tun2socks_adapter'
-$outDir = Join-Path $repoRoot 'entry\src\main\cpp\prebuilt\arm64-v8a'
+$outDir = Join-Path $repoRoot "entry\src\main\cpp\prebuilt\$Abi"
 $work = "$tool\work"
 New-Item -ItemType Directory -Force $outDir, $work | Out-Null
 
 $env:GOROOT = "$tool\ohos-go"
 $env:GOTOOLCHAIN = 'local'
 $env:GOOS = 'openharmony'
-$env:GOARCH = 'arm64'
+$env:GOARCH = $goarch
 $env:CGO_ENABLED = '1'
-$env:CC = "$tool\ohos-clang.bat"
-$env:CXX = "$tool\ohos-clangxx.bat"
+$env:CC = "$tool\$ccSuffix"
+$env:CXX = "$tool\$cxxSuffix"
 $env:CGO_CFLAGS = '-O2 -ftls-model=global-dynamic'
 $env:GOPROXY = 'https://goproxy.cn,direct'
 $env:GOMODCACHE = "$tool\gomodcache"

@@ -7,7 +7,10 @@ if(DEFINED PACKAGE_FIND_FILE)
     include(${PACKAGE_FIND_FILE})
 endif()
 
-set(V2RAYNG_PREBUILT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/arm64-v8a)
+# OHOS_ARCH is provided by the OpenHarmony CMake toolchain (arm64-v8a for
+# devices, x86_64 for the Windows emulator); each ABI has its own prebuilt Go
+# libraries under prebuilt/<ABI>.
+set(V2RAYNG_PREBUILT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/${OHOS_ARCH})
 
 add_library(entry SHARED napi_bridge.cpp)
 target_include_directories(entry PRIVATE "${V2RAYNG_PREBUILT_DIR}")

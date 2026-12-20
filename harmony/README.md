@@ -2,7 +2,7 @@
 
 v2rayNG 的 HarmonyOS NEXT 移植版（API 26，ArkTS / ArkUI，Stage 模型）。界面使用
 原生 ArkTS 实现；数据面复用与 Android 版相同的 Xray 核心，针对 OpenHarmony
-arm64 编译。
+arm64 与 x86_64 编译（x86_64 用于 Windows 上的鸿蒙模拟器）。
 
 ## 功能（MVP）
 
@@ -26,7 +26,8 @@ arm64 编译。
 | `entry/src/main/ets/vpnextension/V2rayVpnAbility.ets` | VPN 扩展：创建 TUN、启动 Xray 与 tun2socks、发布状态 |
 | `entry/src/main/cpp/napi_bridge.cpp` | N-API 模块 `entry`：调用 libXray、控制 tun2socks |
 | `entry/src/main/cpp/tun2socks_adapter/` | Go c-shared 适配层：TUN fd → gVisor netstack → Xray SOCKS5 入站 |
-| `entry/src/main/cpp/prebuilt/arm64-v8a/` | 预编译的 `libxray.so` 与 `libtun2socks.so` |
+| `entry/src/main/cpp/prebuilt/arm64-v8a/` | 预编译的 arm64 版 `libxray.so` 与 `libtun2socks.so` |
+| `entry/src/main/cpp/prebuilt/x86_64/` | 预编译的 x86_64 版 `libxray.so` 与 `libtun2socks.so`（模拟器） |
 | `scripts/` | 重新编译上述两个预编译库的脚本 |
 
 ### 运行流程
@@ -55,9 +56,9 @@ devecocli build --product default --modules entry --build-mode debug
 ```
 
 产物：`entry/build/default/outputs/default/entry-default-unsigned.hap`
-（包含 `arm64-v8a` 的 `libentry.so`、`libxray.so`、`libtun2socks.so` 以及
-`ets/modules.abc`）。该构建未签名；要安装到设备，需在 DevEco Studio（或
-`build-profile.json5`）中配置签名。
+（约 99 MB，同时包含 `arm64-v8a` 与 `x86_64` 两套 `libentry.so`、`libxray.so`、
+`libtun2socks.so` 以及 `ets/modules.abc`）。该构建未签名；未签名包可用 `hdc install`
+直接装到模拟器，真机则需在 DevEco Studio（或 `build-profile.json5`）中配置签名。
 
 ## 重新编译原生库
 
@@ -65,17 +66,23 @@ devecocli build --product default --modules entry --build-mode debug
 需要：
 
 - 位于 `<toolchain>\ohos-go` 的 **ohos-go** 工具链（Go 1.26.5，支持
-  `GOOS=openharmony GOARCH=arm64`；需用更新的宿主 Go 引导生成）
-- `<toolchain>` 下的 `ohos-clang.bat` / `ohos-clangxx.bat`，内部调用
+  `GOOS=openharmony`，`GOARCH=arm64` 或 `amd64`；需用更新的宿主 Go 引导生成）
+- `<toolchain>` 下的 `ohos-clang.bat` / `ohos-clangxx.bat`（arm64）与
+  `ohos-clang-x86_64.bat` / `ohos-clangxx-x86_64.bat`（x86_64），内部调用
   OpenHarmony NDK 的 `clang++ --target=aarch64-linux-ohos --sysroot=... -D__MUSL__`
+  （x86_64 对应 `--target=x86_64-linux-ohos`）
 - 位于 `<toolchain>\libXray` 的 libXray 源码树（tag `v26.7.28`）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-libxray.ps1 -Toolchain D:\HarmonyOS\toolchains
 powershell -ExecutionPolicy Bypass -File scripts\build-tun2socks.ps1 -Toolchain D:\HarmonyOS\toolchains
+# x86_64（模拟器）
+powershell -ExecutionPolicy Bypass -File scripts\build-libxray.ps1 -Toolchain D:\HarmonyOS\toolchains -Abi x86_64
+powershell -ExecutionPolicy Bypass -File scripts\build-tun2socks.ps1 -Toolchain D:\HarmonyOS\toolchains -Abi x86_64
 ```
 
-两个脚本都输出到 `entry/src/main/cpp/prebuilt/arm64-v8a/`。
+两个脚本通过 `-Abi`（`arm64-v8a`，默认；或 `x86_64`）选择目标，分别输出到
+`entry/src/main/cpp/prebuilt/<Abi>/`。
 
 说明：
 
@@ -91,11 +98,18 @@ powershell -ExecutionPolicy Bypass -File scripts\build-tun2socks.ps1 -Toolchain 
 
 ## 已知限制
 
-- 仅验证到 HAP 构建成功。在真实 HarmonyOS 设备上的安装、VPN 授权流程、路由与稳定性
-  均**尚未**测试（开发期间没有可用的设备或模拟器）。
+- **模拟器（HarmonyOS 7.0.0 / API 26，x86_64）已验证**：未签名 HAP 安装与启动、
+  节点导入（`convertShareLinksToXrayJson`）、重启后持久化、原生库加载与调用
+  （界面显示 `Xray 26.7.28`），以及 VPN 扩展被系统拉起后对 `vpn.log` /
+  `vpn_status.json` 写入启动失败状态。
+- **模拟器无法建立 VPN 隧道**：华为 `Network Kit` 文档写明“模拟器不支持 VPN 功能”，
+  开发者论坛答复也确认当前模拟器不支持 VPN 开发。实测点击连接时系统尝试拉起
+  `com.huawei.hmos.vpndialog` 但镜像中不存在该包；绕过界面直接启动扩展时
+  `vpnConnection.create()` 抛出 `Non-system applications use system APIs`（202）。
+  因此 Xray/tun2socks 数据面、路由与稳定性**尚未在真机上验证**，需在真机上复测。
+- 模拟器上只有 x86_64 一套 ABI 被实际执行；`arm64-v8a` 库仅验证了随包构建。
 - VPN 接口始终以全隧道默认路由捕获 IPv4 与 IPv6；未实现分应用 VPN。私有 IPv4 流量由
   Xray 规则直接放行（direct）；direct 规则列表目前无法在界面中编辑。
 - IPv6 默认路由使用空网关并设置 `isDefaultRoute: false`，这是参考 Hey 客户端做法得到
   的变通方案；常规写法尚未在此处尝试。
-- 仅支持 `arm64-v8a`。
 - 导入依赖 libXray 的分享链接解析器；订阅链接与逐节点编辑尚未实现。
