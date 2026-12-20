@@ -1,109 +1,101 @@
 # v2rayNG for HarmonyOS NEXT
 
-HarmonyOS NEXT (API 26, ArkTS / ArkUI, Stage model) port of v2rayNG. The UI is a
-native ArkTS implementation; the data plane reuses the same Xray core as the
-Android app, compiled for OpenHarmony arm64.
+v2rayNG 的 HarmonyOS NEXT 移植版（API 26，ArkTS / ArkUI，Stage 模型）。界面使用
+原生 ArkTS 实现；数据面复用与 Android 版相同的 Xray 核心，针对 OpenHarmony
+arm64 编译。
 
-## Features (MVP)
+## 功能（MVP）
 
-- Import servers by pasting share links (`vless://`, `vmess://`, `trojan://`,
-  `ss://`, one per line). Conversion is done by libXray's
-  `convertShareLinksToXrayJson`, the same code the Android app uses.
-- Server list with selection and deletion; state is stored in ArkData
-  preferences (`v2rayng_store`), keyed by stable server GUIDs.
-- Connect / disconnect through a `VpnExtensionAbility`; traffic counters and
-  runtime logs are shown on the same page.
+- 粘贴分享链接导入节点（`vless://`、`vmess://`、`trojan://`、`ss://`，每行一条）。
+  转换由 libXray 的 `convertShareLinksToXrayJson` 完成，与 Android 版使用同一份代码。
+- 节点列表支持选中与删除；状态保存在 ArkData preferences（`v2rayng_store`）中，
+  以稳定的节点 GUID 作为键。
+- 通过 `VpnExtensionAbility` 连接 / 断开；流量计数与运行日志显示在同一页面。
 
-## Layout
+## 目录结构
 
-| Path | Responsibility |
+| 路径 | 职责 |
 | --- | --- |
-| `entry/src/main/ets/pages/Index.ets` | Main ArkUI page: status card, server list, import panel, logs |
-| `entry/src/main/ets/core/Profiles.ets` | Share-link import, runtime Xray config generation |
-| `entry/src/main/ets/core/Store.ets` | Persistence of servers and selection (preferences) |
-| `entry/src/main/ets/core/FileStore.ets` | Status / log files exchanged with the VPN extension |
-| `entry/src/main/ets/core/VpnConfigBuilder.ets` | HarmonyOS `VpnConfig` (TUN addresses, routes, DNS, MTU) |
-| `entry/src/main/ets/core/VpnShared.ets` | Constants and status types shared by both processes |
-| `entry/src/main/ets/core/Native.ets` | ArkTS wrapper around the N-API bridge |
-| `entry/src/main/ets/vpnextension/V2rayVpnAbility.ets` | VPN extension: creates the TUN, starts Xray and tun2socks, publishes status |
-| `entry/src/main/cpp/napi_bridge.cpp` | N-API module `entry`: invokes libXray, controls tun2socks |
-| `entry/src/main/cpp/tun2socks_adapter/` | Go c-shared adapter: TUN fd → gVisor netstack → Xray SOCKS5 inbound |
-| `entry/src/main/cpp/prebuilt/arm64-v8a/` | Prebuilt `libxray.so` and `libtun2socks.so` |
-| `scripts/` | Scripts that rebuild the two prebuilt libraries |
+| `entry/src/main/ets/pages/Index.ets` | ArkUI 主页面：状态卡片、节点列表、导入面板、日志 |
+| `entry/src/main/ets/core/Profiles.ets` | 分享链接导入、运行时 Xray 配置生成 |
+| `entry/src/main/ets/core/Store.ets` | 节点与选中状态的持久化（preferences） |
+| `entry/src/main/ets/core/FileStore.ets` | 与 VPN 扩展交换的状态 / 日志文件 |
+| `entry/src/main/ets/core/VpnConfigBuilder.ets` | HarmonyOS `VpnConfig`（TUN 地址、路由、DNS、MTU） |
+| `entry/src/main/ets/core/VpnShared.ets` | 两个进程共享的常量与状态类型 |
+| `entry/src/main/ets/core/Native.ets` | N-API 桥的 ArkTS 封装 |
+| `entry/src/main/ets/vpnextension/V2rayVpnAbility.ets` | VPN 扩展：创建 TUN、启动 Xray 与 tun2socks、发布状态 |
+| `entry/src/main/cpp/napi_bridge.cpp` | N-API 模块 `entry`：调用 libXray、控制 tun2socks |
+| `entry/src/main/cpp/tun2socks_adapter/` | Go c-shared 适配层：TUN fd → gVisor netstack → Xray SOCKS5 入站 |
+| `entry/src/main/cpp/prebuilt/arm64-v8a/` | 预编译的 `libxray.so` 与 `libtun2socks.so` |
+| `scripts/` | 重新编译上述两个预编译库的脚本 |
 
-### Runtime flow
+### 运行流程
 
-1. `Index.ets` calls `vpnExtension.startVpnExtensionAbility` with
-   `command=start`, the serialized Xray outbound and the profile name.
-2. `V2rayVpnAbility` creates the VPN TUN with `vpnExtension.createVpnConnection`,
-   writes `vpn_status.json` (`starting`), starts Xray with `runXrayFromJson`
-   (SOCKS5 inbound on `127.0.0.1:10808`, direct rule for private IPv4, outbound
-   tag `proxy`), then starts tun2socks on the TUN fd.
-3. Every second the extension refreshes `vpn_status.json` with byte counters;
-   the UI polls that file and `vpn.log`.
-4. Disconnect sends `command=stop`; the extension stops tun2socks, stops Xray,
-   destroys the VPN connection and writes `stopped`.
+1. `Index.ets` 调用 `vpnExtension.startVpnExtensionAbility`，传入
+   `command=start`、序列化后的 Xray 出站配置和节点名称。
+2. `V2rayVpnAbility` 通过 `vpnExtension.createVpnConnection` 创建 VPN TUN，写入
+   `vpn_status.json`（`starting`），用 `runXrayFromJson` 启动 Xray（SOCKS5 入站
+   `127.0.0.1:10808`，私有 IPv4 走 direct 规则，出站标签 `proxy`），然后在 TUN fd
+   上启动 tun2socks。
+3. 扩展每秒刷新一次 `vpn_status.json` 中的字节计数；界面轮询该文件和 `vpn.log`。
+4. 断开时发送 `command=stop`；扩展依次停止 tun2socks、停止 Xray、销毁 VPN 连接，
+   并写入 `stopped`。
 
-The app's own UID is in `blockedApplications`, so Xray's outbound connections to
-the proxy server bypass the TUN (equivalent to the Android app excluding
-itself). Only the app's traffic is blocked from the TUN; traffic from other apps
-is captured through `0.0.0.0/0` and `::/0` routes.
+应用自身的 UID 位于 `blockedApplications` 中，因此 Xray 到代理服务器的出站连接会
+绕过 TUN（等同于 Android 版排除自身）。被 TUN 排除的只有应用自身的流量；其他应用
+的流量经 `0.0.0.0/0` 和 `::/0` 路由被捕获。
 
-## Build
+## 构建
 
-Requirements: DevEco Studio with the HarmonyOS API 26 SDK. From `harmony/`:
+前置条件：装有 HarmonyOS API 26 SDK 的 DevEco Studio。在 `harmony/` 目录下执行：
 
 ```powershell
 devecocli build --product default --modules entry --build-mode debug
-# or: hvigorw assembleHap --mode module -p module=entry@default -p product=default -p buildMode=debug
+# 或：hvigorw assembleHap --mode module -p module=entry@default -p product=default -p buildMode=debug
 ```
 
-Output: `entry/build/default/outputs/default/entry-default-unsigned.hap`
-(contains `libentry.so`, `libxray.so`, `libtun2socks.so` for `arm64-v8a` and
-`ets/modules.abc`). The build is unsigned; configure a signing profile in
-DevEco Studio (or `build-profile.json5`) to install on a device.
+产物：`entry/build/default/outputs/default/entry-default-unsigned.hap`
+（包含 `arm64-v8a` 的 `libentry.so`、`libxray.so`、`libtun2socks.so` 以及
+`ets/modules.abc`）。该构建未签名；要安装到设备，需在 DevEco Studio（或
+`build-profile.json5`）中配置签名。
 
-## Rebuilding the native libraries
+## 重新编译原生库
 
-The `.so` files are committed so the app builds without a Go toolchain. To
-rebuild them on Windows you need:
+`.so` 文件已提交到仓库，因此不装 Go 工具链也能构建应用。如需在 Windows 上重新编译，
+需要：
 
-- an **ohos-go** toolchain at `<toolchain>\ohos-go` (Go 1.26.5 with
-  `GOOS=openharmony GOARCH=arm64` support; bootstrapped with a newer host Go)
-- `ohos-clang.bat` / `ohos-clangxx.bat` in `<toolchain>` that invoke the
-  OpenHarmony NDK `clang++ --target=aarch64-linux-ohos --sysroot=... -D__MUSL__`
-- the libXray source tree (tag `v26.7.28`) at `<toolchain>\libXray`
+- 位于 `<toolchain>\ohos-go` 的 **ohos-go** 工具链（Go 1.26.5，支持
+  `GOOS=openharmony GOARCH=arm64`；需用更新的宿主 Go 引导生成）
+- `<toolchain>` 下的 `ohos-clang.bat` / `ohos-clangxx.bat`，内部调用
+  OpenHarmony NDK 的 `clang++ --target=aarch64-linux-ohos --sysroot=... -D__MUSL__`
+- 位于 `<toolchain>\libXray` 的 libXray 源码树（tag `v26.7.28`）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-libxray.ps1 -Toolchain D:\HarmonyOS\toolchains
 powershell -ExecutionPolicy Bypass -File scripts\build-tun2socks.ps1 -Toolchain D:\HarmonyOS\toolchains
 ```
 
-Both scripts write to `entry/src/main/cpp/prebuilt/arm64-v8a/`.
+两个脚本都输出到 `entry/src/main/cpp/prebuilt/arm64-v8a/`。
 
-Notes:
+说明：
 
-- `libtun2socks.so` is built from `tun2socks_adapter` (xjasonlyu/tun2socks
-  v2.6.0 + gVisor). HarmonyOS VPN fds reject `Fstat`, which breaks gVisor's
-  socket detection, so `build-tun2socks.ps1` patches `isSocketFD` in a copy of
-  gVisor (under `<toolchain>\work`) to force the generic `Readv` dispatcher and
-  removes the temporary `replace` directive from `go.mod` afterwards.
-- `libxray.so` uses `CGO_CFLAGS=-O2 -ftls-model=global-dynamic` and is linked
-  with `-checklinkname=0`; the resulting library exports `CGoInvoke` and
-  `CGoFree` used by `napi_bridge.cpp`.
-- libXray's `testXray` CGo entry crashed on HarmonyOS during research, so the
-  app starts Xray directly with `runXrayFromJson` and reports its `error` field.
+- `libtun2socks.so` 由 `tun2socks_adapter`（xjasonlyu/tun2socks v2.6.0 + gVisor）
+  编译而来。HarmonyOS 的 VPN fd 不接受 `Fstat`，会破坏 gVisor 的 socket 检测，因此
+  `build-tun2socks.ps1` 会在 gVisor 副本（`<toolchain>\work` 下）中修改 `isSocketFD`，
+  强制走通用的 `Readv` 分发路径，并在结束后删除 `go.mod` 中临时的 `replace` 指令。
+- `libxray.so` 使用 `CGO_CFLAGS=-O2 -ftls-model=global-dynamic` 编译，并以
+  `-checklinkname=0` 链接；生成的库导出 `CGoInvoke` 和 `CGoFree`，供
+  `napi_bridge.cpp` 调用。
+- 调研阶段 libXray 的 `testXray` CGo 入口在 HarmonyOS 上会崩溃，因此应用直接用
+  `runXrayFromJson` 启动 Xray，并上报其 `error` 字段。
 
-## Known limitations
+## 已知限制
 
-- Only verified by a successful HAP build. Installation, VPN permission flow,
-  routing and stability on a real HarmonyOS device have **not** been tested yet
-  (no device or emulator was available during development).
-- The VPN interface always captures IPv4 and IPv6 with full-tunnel default
-  routes; per-app VPN is not implemented. Private IPv4 traffic is routed direct
-  by Xray rules; the direct rule list cannot be edited from the UI yet.
-- The IPv6 default route uses an empty gateway with `isDefaultRoute: false`, a
-  workaround observed in the Hey client; the ordinary form was not tried here.
-- `arm64-v8a` only.
-- Import relies on libXray's share-link parser; subscription URLs and per-profile
-  editing are not implemented.
+- 仅验证到 HAP 构建成功。在真实 HarmonyOS 设备上的安装、VPN 授权流程、路由与稳定性
+  均**尚未**测试（开发期间没有可用的设备或模拟器）。
+- VPN 接口始终以全隧道默认路由捕获 IPv4 与 IPv6；未实现分应用 VPN。私有 IPv4 流量由
+  Xray 规则直接放行（direct）；direct 规则列表目前无法在界面中编辑。
+- IPv6 默认路由使用空网关并设置 `isDefaultRoute: false`，这是参考 Hey 客户端做法得到
+  的变通方案；常规写法尚未在此处尝试。
+- 仅支持 `arm64-v8a`。
+- 导入依赖 libXray 的分享链接解析器；订阅链接与逐节点编辑尚未实现。
