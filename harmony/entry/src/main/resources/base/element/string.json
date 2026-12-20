@@ -1,0 +1,108 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "v2rayNG HarmonyOS 客户端"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "v2rayNG 客户端"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "V2rayNG"
+    },
+    {
+      "name": "action_import",
+      "value": "导入"
+    },
+    {
+      "name": "action_add",
+      "value": "添加"
+    },
+    {
+      "name": "action_cancel",
+      "value": "取消"
+    },
+    {
+      "name": "action_connect",
+      "value": "连接"
+    },
+    {
+      "name": "action_disconnect",
+      "value": "断开"
+    },
+    {
+      "name": "action_delete",
+      "value": "删除"
+    },
+    {
+      "name": "action_refresh",
+      "value": "刷新"
+    },
+    {
+      "name": "action_clear",
+      "value": "清空"
+    },
+    {
+      "name": "import_title",
+      "value": "导入节点"
+    },
+    {
+      "name": "import_hint",
+      "value": "粘贴分享链接，每行一个（vless:// vmess:// trojan:// ss://）"
+    },
+    {
+      "name": "import_placeholder",
+      "value": "vless://...\nvmess://...\ntrojan://..."
+    },
+    {
+      "name": "tab_nodes",
+      "value": "节点"
+    },
+    {
+      "name": "tab_logs",
+      "value": "日志"
+    },
+    {
+      "name": "empty_nodes",
+      "value": "暂无节点，点击右上角「导入」粘贴分享链接"
+    },
+    {
+      "name": "empty_logs",
+      "value": "暂无日志"
+    },
+    {
+      "name": "logs_title",
+      "value": "运行日志"
+    },
+    {
+      "name": "nodes_title",
+      "value": "节点列表"
+    },
+    {
+      "name": "msg_imported",
+      "value": "已导入 %d 个节点"
+    },
+    {
+      "name": "msg_all_duplicates",
+      "value": "所有节点均已存在"
+    },
+    {
+      "name": "msg_need_selection",
+      "value": "请先选择一个节点"
+    },
+    {
+      "name": "msg_delete_confirm",
+      "value": "确定删除该节点？"
+    },
+    {
+      "name": "upload_label",
+      "value": "上传"
+    },
+    {
+      "name": "download_label",
+      "value": "下载"
+    }
+  ]
+}
