@@ -1,0 +1,51 @@
+diff --git a/share/transport_build.go b/share/transport_build.go
+index 11f9d6b..b4a3a95 100644
+--- a/share/transport_build.go
++++ b/share/transport_build.go
+@@ -96,17 +96,28 @@ func buildStreamFromTransportFields(t shareTransportFields) (*conf.StreamConfig,
+ 			streamSettings.RAWSettings = rawSettings
+ 		}
+ 	case "kcp", "mkcp":
+-		kcpSettings := &conf.KCPConfig{}
+-		if t.HeaderType != "" {
+-			header := XrayFakeHeader{Type: t.HeaderType}
+-			headerRawMessage, err := convertJsonToRawMessage(header)
++		// xray-core removed kcpSettings.header/seed; they are expressed as
++		// finalmask UDP layers instead: the seed (AES-128-GCM password) is the
++		// innermost layer and the legacy header obfuscation sits outside it.
++		streamSettings.KCPSettings = &conf.KCPConfig{}
++		udpMasks := make([]conf.Mask, 0, 2)
++		if t.Seed != "" {
++			seedSettings, err := convertJsonToRawMessage(conf.MkcpLegacy{Value: t.Seed})
+ 			if err != nil {
+ 				return nil, err
+ 			}
+-			kcpSettings.HeaderConfig = headerRawMessage
++			udpMasks = append(udpMasks, conf.Mask{Type: "mkcp-legacy", Settings: &seedSettings})
++		}
++		if t.HeaderType != "" && !strings.EqualFold(t.HeaderType, "none") {
++			headerSettings, err := convertJsonToRawMessage(conf.MkcpLegacy{Header: t.HeaderType})
++			if err != nil {
++				return nil, err
++			}
++			udpMasks = append(udpMasks, conf.Mask{Type: "mkcp-legacy", Settings: &headerSettings})
++		}
++		if len(udpMasks) > 0 {
++			streamSettings.FinalMask = &conf.FinalMask{Udp: udpMasks}
+ 		}
+-		kcpSettings.Seed = new(t.Seed)
+-		streamSettings.KCPSettings = kcpSettings
+ 	case "ws", "websocket":
+ 		streamSettings.WSSettings = &conf.WebSocketConfig{Path: t.Path, Host: t.Host}
+ 	case "grpc", "gun":
+@@ -138,6 +149,10 @@ func buildStreamFromTransportFields(t shareTransportFields) (*conf.StreamConfig,
+ 		if err := json.Unmarshal([]byte(t.FMJSON), &finalMask); err != nil {
+ 			return nil, err
+ 		}
++		if finalMask != nil && streamSettings.FinalMask != nil {
++			// Keep the legacy seed/header layers innermost.
++			finalMask.Udp = append(streamSettings.FinalMask.Udp, finalMask.Udp...)
++		}
+ 		streamSettings.FinalMask = finalMask
+ 	}
+ 

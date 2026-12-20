@@ -10,7 +10,9 @@ arm64 与 x86_64 编译（x86_64 用于 Windows 上的鸿蒙模拟器）。
 
 - **导入**：粘贴分享链接（`vless://`、`vmess://`、`trojan://`、`ss://`，每行一条）导入节点。
   转换由 libXray 的 `convertShareLinksToXrayJson` 完成，与 Android 版使用同一份代码；
-  重复链接会被跳过并在提示中报告。
+  重复链接会被跳过并在提示中报告。`vmess://` 的 mKCP（`net: "kcp"`）传输由打过补丁的
+  libXray 映射为当前 xray-core 要求的 `finalmask.udp`（`mkcp-legacy`）伪装，旧的
+  `kcpSettings.header` / `seed` 写法不再使用（见下文「重新编译原生库」）。
 - **订阅**：「订阅」页签可添加订阅（名称可留空，默认取 URL 主机名；地址限 http/https）、
   拉取并解析订阅内容（Base64 编码列表或纯分享链接）、查看最近更新时间 / 节点数 /
   流量与到期信息（`subscription-userinfo`）、一键更新、删除订阅（连同其节点）。
@@ -72,7 +74,7 @@ arm64 与 x86_64 编译（x86_64 用于 Windows 上的鸿蒙模拟器）。
 | `entry/src/main/cpp/tun2socks_adapter/` | Go c-shared 适配层：TUN fd → gVisor netstack → Xray SOCKS5 入站 |
 | `entry/src/main/cpp/prebuilt/arm64-v8a/` | 预编译的 arm64 版 `libxray.so` 与 `libtun2socks.so` |
 | `entry/src/main/cpp/prebuilt/x86_64/` | 预编译的 x86_64 版 `libxray.so` 与 `libtun2socks.so`（模拟器） |
-| `scripts/` | 重新编译上述两个预编译库的脚本 |
+| `scripts/` | 重新编译上述两个预编译库的脚本；`scripts/patches/` 存放 libXray 源码补丁 |
 
 ### 运行流程
 
@@ -141,6 +143,13 @@ powershell -ExecutionPolicy Bypass -File scripts\build-tun2socks.ps1 -Toolchain 
 - `libxray.so` 使用 `CGO_CFLAGS=-O2 -ftls-model=global-dynamic` 编译，并以
   `-checklinkname=0` 链接；生成的库导出 `CGoInvoke` 和 `CGoFree`，供
   `napi_bridge.cpp` 调用。
+- **mKCP 补丁**：xray-core 已移除 `kcpSettings.header` 与 `kcpSettings.seed`，改用
+  `finalmask.udp` 中的 `mkcp-legacy`（`header` 取 `dns/dtls/srtp/utp/wechat/wireguard`，
+  `value` 为 `aes128gcm` 密码；数组第一项为最内层）。上游 libXray `v26.7.28` 仍写入旧字段，
+  导致所有 `net: "kcp"` 的节点在校验时报
+  `mkcp header & seed are removed, use finalmask/udp header-* & mkcp-original & mkcp-aes128gcm instead`。
+  编译前在 libXray 源码根目录应用 `scripts/patches/libxray-v26.7.28-mkcp-finalmask.patch`
+  （`git apply` 或 `patch -p1`），仓库中已提交的 `libxray.so` 已包含该修复。
 - 调研阶段 libXray 的 `testXray` CGo 入口在 HarmonyOS 上会崩溃，因此应用直接用
   `runXrayFromJson` 启动 Xray，并上报其 `error` 字段。
 
