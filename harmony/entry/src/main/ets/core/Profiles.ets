@@ -13,6 +13,12 @@ export class V2Profile {
   /** Raw outbound JSON produced by libXray's ConvertShareLinksToXrayJson. */
   outboundJson: string = '';
   createdAt: number = 0;
+  /** Subscription id owning this node; empty for manually imported nodes. */
+  groupId: string = '';
+  /** Last real delay in milliseconds; -1 means not tested yet. */
+  delayMs: number = -1;
+  /** Failure reason of the last delay test; empty when it succeeded. */
+  delayError: string = '';
 }
 
 interface EndpointShape {
@@ -55,6 +61,11 @@ function newGuid(): string {
   const randomPart: string = Math.random().toString(36).substring(2, 10);
   const randomPart2: string = Math.random().toString(36).substring(2, 8);
   return `${Date.now().toString(36)}-${randomPart}${randomPart2}`;
+}
+
+/** Content identity used to match nodes across subscription updates. */
+export function profileContentKey(profile: V2Profile): string {
+  return `${profile.protocol}|${profile.address}|${profile.port}|${profile.outboundJson}`;
 }
 
 function endpointOf(settings: SettingsShape | undefined): EndpointShape {
@@ -124,25 +135,25 @@ function collectOutbounds(outbounds: OutboundShape[] | undefined, existingKeys: 
 function existingKeysOf(existing: V2Profile[]): Set<string> {
   const keys: Set<string> = new Set<string>();
   for (let i = 0; i < existing.length; i++) {
-    const p: V2Profile = existing[i];
-    keys.add(`${p.protocol}|${p.address}|${p.port}|${p.outboundJson}`);
+    keys.add(profileContentKey(existing[i]));
   }
   return keys;
 }
 
 /**
- * Imports share links, subscription text (base64), Clash YAML or Xray JSON.
+ * Parses share links, subscription text (base64), Clash YAML or Xray JSON into
+ * profiles, removing duplicates inside the input itself.
  * A multi-line input is retried line by line when the whole-text conversion
  * fails so that one malformed link does not discard the valid ones.
  */
-export function importShareText(text: string, existing: V2Profile[]): ImportOutcome {
+export function parseShareText(text: string): ImportOutcome {
   const outcome: ImportOutcome = new ImportOutcome();
   const input: string = text.trim();
   if (input.length === 0) {
     outcome.errors.push('请先粘贴分享链接或订阅内容');
     return outcome;
   }
-  const keys: Set<string> = existingKeysOf(existing);
+  const keys: Set<string> = new Set<string>();
   const whole: NativeResponse<ConvertedConfigShape> = convertOnce(input);
   if (whole.success && whole.data !== undefined && whole.data.outbounds !== undefined) {
     collectOutbounds(whole.data.outbounds, keys, outcome);
@@ -170,6 +181,95 @@ export function importShareText(text: string, existing: V2Profile[]): ImportOutc
     outcome.errors.push('未找到可用节点');
   }
   return outcome;
+}
+
+/**
+ * Imports user supplied share text, skipping nodes that already exist in the
+ * store (regardless of which group they belong to).
+ */
+export function importShareText(text: string, existing: V2Profile[]): ImportOutcome {
+  const parsed: ImportOutcome = parseShareText(text);
+  const keys: Set<string> = existingKeysOf(existing);
+  const outcome: ImportOutcome = new ImportOutcome();
+  for (let i = 0; i < parsed.added.length; i++) {
+    const profile: V2Profile = parsed.added[i];
+    const key: string = profileContentKey(profile);
+    if (keys.has(key)) {
+      outcome.duplicateCount += 1;
+      continue;
+    }
+    keys.add(key);
+    outcome.added.push(profile);
+  }
+  outcome.duplicateCount += parsed.duplicateCount;
+  outcome.errors = parsed.errors;
+  return outcome;
+}
+
+export class SubscriptionApply {
+  nodes: V2Profile[] = [];
+  addedCount: number = 0;
+  keptCount: number = 0;
+  removedCount: number = 0;
+}
+
+/**
+ * Reconciles freshly parsed subscription nodes against the nodes already in
+ * that group: unchanged nodes keep their GUIDs (and the current selection),
+ * new nodes get fresh GUIDs, vanished nodes are dropped.
+ */
+export function applySubscriptionNodes(subscriptionId: string, parsed: V2Profile[],
+  existingInGroup: V2Profile[]): SubscriptionApply {
+  const result: SubscriptionApply = new SubscriptionApply();
+  const previous: Map<string, V2Profile> = new Map<string, V2Profile>();
+  for (let i = 0; i < existingInGroup.length; i++) {
+    previous.set(profileContentKey(existingInGroup[i]), existingInGroup[i]);
+  }
+  const used: Set<string> = new Set<string>();
+  for (let i = 0; i < parsed.length; i++) {
+    const candidate: V2Profile = parsed[i];
+    const key: string = profileContentKey(candidate);
+    const known: V2Profile | undefined = previous.get(key);
+    if (known !== undefined && !used.has(known.guid)) {
+      known.groupId = subscriptionId;
+      result.nodes.push(known);
+      used.add(known.guid);
+      result.keptCount += 1;
+    } else {
+      candidate.groupId = subscriptionId;
+      candidate.delayMs = -1;
+      result.nodes.push(candidate);
+      result.addedCount += 1;
+    }
+  }
+  for (let i = 0; i < existingInGroup.length; i++) {
+    if (!used.has(existingInGroup[i].guid)) {
+      result.removedCount += 1;
+    }
+  }
+  return result;
+}
+
+interface ShareLinksShape {
+  links?: string;
+}
+
+/** Converts a stored outbound back into its share link through libXray. */
+export function profileToShareLink(profile: V2Profile): string {
+  if (profile.outboundJson.length === 0) {
+    return '';
+  }
+  try {
+    const xrayJson: string = '{"outbounds":[' + profile.outboundJson + ']}';
+    const response: NativeResponse<ShareLinksShape> =
+      invokeNative<ShareLinksShape>('convertXrayJsonToShareLinks', JSON.stringify({ xrayJson: xrayJson }));
+    if (!response.success || response.data === undefined || response.data.links === undefined) {
+      return '';
+    }
+    return response.data.links.trim();
+  } catch (err) {
+    return '';
+  }
 }
 
 /**

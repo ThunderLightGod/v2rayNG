@@ -4,21 +4,35 @@ v2rayNG 的 HarmonyOS NEXT 移植版（API 26，ArkTS / ArkUI，Stage 模型）�
 原生 ArkTS 实现；数据面复用与 Android 版相同的 Xray 核心，针对 OpenHarmony
 arm64 与 x86_64 编译（x86_64 用于 Windows 上的鸿蒙模拟器）。
 
-## 功能（MVP）
+## 功能
 
-- 粘贴分享链接导入节点（`vless://`、`vmess://`、`trojan://`、`ss://`，每行一条）。
-  转换由 libXray 的 `convertShareLinksToXrayJson` 完成，与 Android 版使用同一份代码。
-- 节点列表支持选中与删除；状态保存在 ArkData preferences（`v2rayng_store`）中，
-  以稳定的节点 GUID 作为键。
-- 通过 `VpnExtensionAbility` 连接 / 断开；流量计数与运行日志显示在同一页面。
+当前已实现（按与原版 Android v2rayNG 对齐的顺序逐阶段补齐）：
+
+- **导入**：粘贴分享链接（`vless://`、`vmess://`、`trojan://`、`ss://`，每行一条）导入节点。
+  转换由 libXray 的 `convertShareLinksToXrayJson` 完成，与 Android 版使用同一份代码；
+  重复链接会被跳过并在提示中报告。
+- **订阅**：「订阅」页签可添加订阅（名称可留空，默认取 URL 主机名；地址限 http/https）、
+  拉取并解析订阅内容（Base64 编码列表或纯分享链接）、查看最近更新时间 / 节点数 /
+  流量与到期信息（`subscription-userinfo`）、一键更新、删除订阅（连同其节点）。
+  更新时按分享链接对账：未变化的节点保留原 GUID 与选中状态，只增删有变化的节点。
+  拉取失败（HTTP 错误、超时、空内容等）保留订阅并显示原因。
+- **节点管理**：按分组（全部 / 手动导入 / 各订阅）筛选；按名称或地址搜索；
+  按默认、名称、延迟排序；经 libXray 在后台线程真实测速并显示毫秒数或「超时」；
+  节点 ⋯ 菜单支持测速、重命名、复制分享链接、删除（带确认）。
+- **节点列表**支持选中；全部状态保存在 ArkData preferences（`v2rayng_store`）中，
+  以稳定的节点 GUID / 分组 ID / 订阅 ID 作为键；旧版单列表数据自动迁移到「手动导入」分组。
+- **VPN**：通过 `VpnExtensionAbility` 连接 / 断开；流量计数与运行日志显示在同一页面。
 
 ## 目录结构
 
 | 路径 | 职责 |
 | --- | --- |
-| `entry/src/main/ets/pages/Index.ets` | ArkUI 主页面：状态卡片、节点列表、导入面板、日志 |
-| `entry/src/main/ets/core/Profiles.ets` | 分享链接导入、运行时 Xray 配置生成 |
-| `entry/src/main/ets/core/Store.ets` | 节点与选中状态的持久化（preferences） |
+| `entry/src/main/ets/pages/Index.ets` | ArkUI 主页面：状态卡片、节点页签（分组 / 搜索 / 排序 / 列表 / 更多菜单）、订阅页签、日志页签、导入面板与各对话框 |
+| `entry/src/main/ets/core/Profiles.ets` | 分享链接导入与导出（分享链接）、运行时 Xray 配置生成、节点分组辅助 |
+| `entry/src/main/ets/core/Subscriptions.ets` | 订阅模型：HTTP 拉取、内容解析（Base64 / 纯链接）、`subscription-userinfo` 解析、节点对账（保留未变节点 GUID） |
+| `entry/src/main/ets/core/DelayTest.ets` | 延迟测速：并发限流的 ping 调度、总超时控制、结果汇总 |
+| `entry/src/main/ets/core/PingTask.ets` | 在 taskpool 线程中调用原生测速的入口（避免阻塞 UI 线程） |
+| `entry/src/main/ets/core/Store.ets` | 节点、分组、订阅与选中状态的持久化（preferences）及旧数据迁移 |
 | `entry/src/main/ets/core/FileStore.ets` | 与 VPN 扩展交换的状态 / 日志文件 |
 | `entry/src/main/ets/core/VpnConfigBuilder.ets` | HarmonyOS `VpnConfig`（TUN 地址、路由、DNS、MTU） |
 | `entry/src/main/ets/core/VpnShared.ets` | 两个进程共享的常量与状态类型 |
@@ -112,4 +126,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build-tun2socks.ps1 -Toolchain 
   Xray 规则直接放行（direct）；direct 规则列表目前无法在界面中编辑。
 - IPv6 默认路由使用空网关并设置 `isDefaultRoute: false`，这是参考 Hey 客户端做法得到
   的变通方案；常规写法尚未在此处尝试。
-- 导入依赖 libXray 的分享链接解析器；订阅链接与逐节点编辑尚未实现。
+- 导入依赖 libXray 的分享链接解析器。订阅不支持自定义 User-Agent / 自定义请求头；
+  不提供订阅重命名与「全部更新」，也不解析非标准格式的订阅（只识别 Base64 分享链接列表与纯链接列表）。
+- 测速对每个节点使用 libXray `ping`（5 秒超时），串行执行；模拟器上 203.0.113.0/24 的测试节点均返回「超时」，
+  能拿到真实毫秒延迟的路径需在真机 / 可达节点上复测。
+- 仍未实现（后续阶段）：路由与代理设置（分应用代理、自定义路由规则、DNS / 嗅探 / MUX / MTU 等）、
+  从剪贴板 / 文件导入导出、二维码、配置备份恢复、深浅主题与语言切换、日志级别。
