@@ -8,6 +8,7 @@ import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { V2Profile } from './Profiles';
 import { V2Subscription } from './Subscriptions';
+import { AppSettings, normalizeSettings } from './Settings';
 
 const STORE_NAME: string = 'v2rayng_store';
 const KEY_STATE: string = 'state';
@@ -22,6 +23,7 @@ export class StoredState {
   subscriptions: V2Subscription[] = [];
   selectedGuid: string = '';
   activeGroupId: string = GROUP_ALL;
+  settings: AppSettings = new AppSettings();
 }
 
 export function normalizeProfile(raw: V2Profile): V2Profile {
@@ -84,6 +86,7 @@ export async function loadState(context: common.Context): Promise<StoredState> {
     }
     state.selectedGuid = parsed.selectedGuid ?? '';
     state.activeGroupId = parsed.activeGroupId ?? GROUP_ALL;
+    state.settings = normalizeSettings(parsed.settings);
   } catch (err) {
     // Corrupted or unreadable store: start with an empty state.
     return new StoredState();

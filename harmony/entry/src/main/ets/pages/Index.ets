@@ -45,14 +45,38 @@ import {
   VPN_COMMAND_START,
   VPN_COMMAND_STOP,
   VPN_LOG_FILE,
-  VPN_MTU_DEFAULT,
   VPN_PARAM_MTU,
   VPN_PARAM_OUTBOUND,
   VPN_PARAM_PROFILE_NAME,
+  VPN_PARAM_SETTINGS,
   VpnStatus,
   defaultStatus,
   stateLabel
 } from '../core/VpnShared';
+import { clampMtu } from '../core/VpnConfigBuilder';
+import {
+  AppSettings,
+  DOMAIN_STRATEGY_AS_IS,
+  DOMAIN_STRATEGY_IP_IF_NON_MATCH,
+  DOMAIN_STRATEGY_IP_ON_DEMAND,
+  PER_APP_EXCLUDE,
+  PER_APP_OFF,
+  PER_APP_ONLY,
+  ROUTE_RULE_MAX,
+  RULE_ACTION_BLOCK,
+  RULE_ACTION_DIRECT,
+  RULE_ACTION_PROXY,
+  RULE_KIND_DOMAIN,
+  RULE_KIND_IP,
+  RULE_KIND_KEYWORD,
+  RouteRule,
+  cloneRule,
+  isValidRuleValue,
+  newRuleId,
+  normalizeSettings,
+  splitList,
+  validateSettings
+} from '../core/Settings';
 import { getXrayVersion } from '../core/Native';
 import { DelayOutcome, testProfileDelay } from '../core/DelayTest';
 
@@ -71,6 +95,7 @@ const STATUS_POLL_MS: number = 1000;
 const TAB_NODES: number = 0;
 const TAB_SUBSCRIPTIONS: number = 1;
 const TAB_LOGS: number = 2;
+const TAB_SETTINGS: number = 3;
 
 const SORT_DEFAULT: number = 0;
 const SORT_NAME: number = 1;
@@ -135,6 +160,23 @@ struct Index {
   @State logText: string = '';
   @State coreVersion: string = '';
   @State busy: boolean = false;
+  @State settings: AppSettings = new AppSettings();
+  @State setProxyOnly: boolean = false;
+  @State setBypassLan: boolean = true;
+  @State setDomainStrategy: string = DOMAIN_STRATEGY_AS_IS;
+  @State setDnsServer: string = '1.1.1.1';
+  @State setSniffing: boolean = true;
+  @State setSniffRouteOnly: boolean = false;
+  @State setMuxEnabled: boolean = false;
+  @State setMuxConcurrency: string = '8';
+  @State setMtu: string = '1500';
+  @State setPerAppMode: string = PER_APP_OFF;
+  @State setExcludedApps: string = '';
+  @State setIncludedApps: string = '';
+  @State draftRules: RouteRule[] = [];
+  @State ruleKind: string = RULE_KIND_DOMAIN;
+  @State ruleAction: string = RULE_ACTION_PROXY;
+  @State ruleValue: string = '';
   private uiContext: common.UIAbilityContext | null = null;
   private pollTimer: number = -1;
 
@@ -172,6 +214,8 @@ struct Index {
     this.subscriptions = state.subscriptions;
     this.selectedGuid = state.selectedGuid;
     this.activeGroupId = state.activeGroupId;
+    this.settings = state.settings;
+    this.applySettingsDraft(state.settings);
     this.ensureConsistentSelection();
     this.ensureActiveGroup();
   }
@@ -202,16 +246,18 @@ struct Index {
     }
   }
 
-  private async persistState(): Promise<void> {
+  private async persistState(): Promise<boolean> {
     const state: StoredState = new StoredState();
     state.profiles = this.profiles;
     state.subscriptions = this.subscriptions;
     state.selectedGuid = this.selectedGuid;
     state.activeGroupId = this.activeGroupId;
+    state.settings = this.settings;
     const ok: boolean = await saveState(this.requireContext(), state);
     if (!ok) {
       this.showToast('保存本地数据失败');
     }
+    return ok;
   }
 
   private replaceProfile(updated: V2Profile): void {
@@ -805,12 +851,13 @@ struct Index {
 
   private async connect(profile: V2Profile): Promise<void> {
     this.busy = true;
-    const outboundJson: string = buildRuntimeOutbound(profile);
+    const outboundJson: string = buildRuntimeOutbound(profile, this.settings);
     const parameters: Record<string, Object> = {};
     parameters[VPN_COMMAND_KEY] = VPN_COMMAND_START;
     parameters[VPN_PARAM_OUTBOUND] = outboundJson;
     parameters[VPN_PARAM_PROFILE_NAME] = profile.name;
-    parameters[VPN_PARAM_MTU] = VPN_MTU_DEFAULT;
+    parameters[VPN_PARAM_MTU] = clampMtu(this.settings.mtu);
+    parameters[VPN_PARAM_SETTINGS] = JSON.stringify(this.settings);
     const want: Want = {
       bundleName: VPN_BUNDLE_NAME,
       abilityName: VPN_ABILITY_NAME,
@@ -864,6 +911,167 @@ struct Index {
     } catch (err) {
       return error.toString();
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Settings
+  // ---------------------------------------------------------------------
+
+  /** Copies saved settings into the editable form fields. */
+  private applySettingsDraft(source: AppSettings): void {
+    this.setProxyOnly = source.proxyOnly;
+    this.setBypassLan = source.bypassLan;
+    this.setDomainStrategy = source.domainStrategy;
+    this.setDnsServer = source.dnsServer;
+    this.setSniffing = source.sniffing;
+    this.setSniffRouteOnly = source.sniffRouteOnly;
+    this.setMuxEnabled = source.muxEnabled;
+    this.setMuxConcurrency = source.muxConcurrency.toString();
+    this.setMtu = source.mtu.toString();
+    this.setPerAppMode = source.perAppMode;
+    this.setExcludedApps = source.excludedApps.join('\n');
+    this.setIncludedApps = source.includedApps.join('\n');
+    const rules: RouteRule[] = [];
+    for (let i = 0; i < source.rules.length; i++) {
+      rules.push(cloneRule(source.rules[i]));
+    }
+    this.draftRules = rules;
+    this.ruleKind = RULE_KIND_DOMAIN;
+    this.ruleAction = RULE_ACTION_PROXY;
+    this.ruleValue = '';
+  }
+
+  /** Reads the form fields back into a settings object (not yet validated). */
+  private collectSettingsDraft(): AppSettings {
+    const next: AppSettings = new AppSettings();
+    next.proxyOnly = this.setProxyOnly;
+    next.bypassLan = this.setBypassLan;
+    next.domainStrategy = this.setDomainStrategy;
+    next.dnsServer = this.setDnsServer.trim();
+    next.sniffing = this.setSniffing;
+    next.sniffRouteOnly = this.setSniffRouteOnly;
+    next.muxEnabled = this.setMuxEnabled;
+    next.muxConcurrency = Number(this.setMuxConcurrency.trim());
+    next.mtu = Number(this.setMtu.trim());
+    next.perAppMode = this.setPerAppMode;
+    next.excludedApps = splitList(this.setExcludedApps);
+    next.includedApps = splitList(this.setIncludedApps);
+    const rules: RouteRule[] = [];
+    for (let i = 0; i < this.draftRules.length; i++) {
+      rules.push(cloneRule(this.draftRules[i]));
+    }
+    next.rules = rules;
+    return next;
+  }
+
+  private async saveSettingsDraft(): Promise<void> {
+    const candidate: AppSettings = this.collectSettingsDraft();
+    const error: string = validateSettings(candidate);
+    if (error.length > 0) {
+      this.showToast(error);
+      return;
+    }
+    const normalized: AppSettings = normalizeSettings(candidate);
+    this.settings = normalized;
+    this.applySettingsDraft(normalized);
+    const ok: boolean = await this.persistState();
+    this.showToast(ok ? '设置已保存' : '保存设置失败');
+  }
+
+  private resetSettingsDraft(): void {
+    this.applySettingsDraft(new AppSettings());
+    this.showToast('已恢复默认值，点击「保存设置」后生效');
+  }
+
+  private applySettingsChoice(group: string, value: number): void {
+    if (group === 'mode') {
+      this.setProxyOnly = value === 1;
+    } else if (group === 'perapp') {
+      this.setPerAppMode = value === 0 ? PER_APP_OFF : (value === 1 ? PER_APP_EXCLUDE : PER_APP_ONLY);
+    } else if (group === 'strategy') {
+      this.setDomainStrategy = value === 0 ? DOMAIN_STRATEGY_AS_IS :
+        (value === 1 ? DOMAIN_STRATEGY_IP_IF_NON_MATCH : DOMAIN_STRATEGY_IP_ON_DEMAND);
+    } else if (group === 'kind') {
+      this.ruleKind = value === 0 ? RULE_KIND_DOMAIN : (value === 1 ? RULE_KIND_IP : RULE_KIND_KEYWORD);
+    } else if (group === 'action') {
+      this.ruleAction = value === 0 ? RULE_ACTION_PROXY : (value === 1 ? RULE_ACTION_DIRECT : RULE_ACTION_BLOCK);
+    }
+  }
+
+  private addDraftRule(): void {
+    const value: string = this.ruleValue.trim();
+    if (value.length === 0) {
+      this.showToast('请输入规则的值');
+      return;
+    }
+    if (this.draftRules.length >= ROUTE_RULE_MAX) {
+      this.showToast(`自定义规则最多 ${ROUTE_RULE_MAX} 条`);
+      return;
+    }
+    if (!isValidRuleValue(this.ruleKind, value)) {
+      if (this.ruleKind === RULE_KIND_IP) {
+        this.showToast('请输入有效的 IP 或 CIDR，如 1.1.1.1 或 10.0.0.0/8');
+      } else if (this.ruleKind === RULE_KIND_KEYWORD) {
+        this.showToast('关键词只能包含字母、数字、点、下划线和连字符');
+      } else {
+        this.showToast('请输入有效的域名，如 example.com');
+      }
+      return;
+    }
+    const rule: RouteRule = new RouteRule();
+    rule.id = newRuleId();
+    rule.kind = this.ruleKind;
+    rule.value = this.ruleKind === RULE_KIND_IP ? value : value.toLowerCase();
+    rule.action = this.ruleAction;
+    this.draftRules = this.draftRules.concat([rule]);
+    this.ruleValue = '';
+  }
+
+  private removeDraftRule(id: string): void {
+    this.draftRules = this.draftRules.filter((rule: RouteRule) => rule.id !== id);
+  }
+
+  private ruleKindLabel(kind: string): string {
+    if (kind === RULE_KIND_IP) {
+      return 'IP';
+    }
+    if (kind === RULE_KIND_KEYWORD) {
+      return '关键词';
+    }
+    return '域名';
+  }
+
+  private ruleActionLabel(action: string): string {
+    if (action === RULE_ACTION_DIRECT) {
+      return '直连';
+    }
+    if (action === RULE_ACTION_BLOCK) {
+      return '拦截';
+    }
+    return '代理';
+  }
+
+  private rulePlaceholder(): string {
+    if (this.ruleKind === RULE_KIND_IP) {
+      return '如 10.0.0.0/8';
+    }
+    if (this.ruleKind === RULE_KIND_KEYWORD) {
+      return '如 google';
+    }
+    return '如 example.com';
+  }
+
+  private modeLabel(): string {
+    if (this.settings.proxyOnly) {
+      return '仅代理模式 · SOCKS5 127.0.0.1:10808';
+    }
+    let label: string = `VPN 模式 · MTU ${this.settings.mtu}`;
+    if (this.settings.perAppMode === PER_APP_ONLY) {
+      label += ' · 仅代理选中应用';
+    } else if (this.settings.perAppMode === PER_APP_EXCLUDE) {
+      label += ' · 排除选中应用';
+    }
+    return label;
   }
 
   // ---------------------------------------------------------------------
@@ -950,6 +1158,12 @@ struct Index {
           .textAlign(TextAlign.Start)
       }
 
+      Text(this.modeLabel())
+        .fontSize(12)
+        .fontColor(COLOR_HINT)
+        .width('100%')
+        .textAlign(TextAlign.Start)
+
       Row() {
         Column({ space: 2 }) {
           Text($r('app.string.upload_label'))
@@ -1017,6 +1231,7 @@ struct Index {
       this.tabButton($r('app.string.tab_nodes'), TAB_NODES)
       this.tabButton('订阅', TAB_SUBSCRIPTIONS)
       this.tabButton($r('app.string.tab_logs'), TAB_LOGS)
+      this.tabButton('设置', TAB_SETTINGS)
       Blank()
       if (this.activeTab === TAB_NODES) {
         Text(`${this.profiles.length} 个节点`)
@@ -1609,6 +1824,431 @@ struct Index {
     })
   }
 
+  // ---------------------------- Settings ------------------------------
+
+  @Builder
+  choiceChip(label: string, selected: boolean, group: string, value: number) {
+    Text(label)
+      .fontSize(12)
+      .fontWeight(selected ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(selected ? '#FFFFFF' : COLOR_TEXT)
+      .backgroundColor(selected ? COLOR_PRIMARY : '#F2F3F5')
+      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      .borderRadius(14)
+      .onClick(() => {
+        this.applySettingsChoice(group, value);
+      })
+  }
+
+  @Builder
+  settingsCardTitle(title: string) {
+    Text(title)
+      .fontSize(15)
+      .fontWeight(FontWeight.Bold)
+      .fontColor(COLOR_TEXT)
+      .width('100%')
+      .textAlign(TextAlign.Start)
+  }
+
+  @Builder
+  settingsHint(text: string) {
+    Text(text)
+      .fontSize(12)
+      .fontColor(COLOR_SUBTEXT)
+      .width('100%')
+      .textAlign(TextAlign.Start)
+  }
+
+  @Builder
+  settingsPanel() {
+    Column({ space: 10 }) {
+      Scroll() {
+        Column({ space: 10 }) {
+          if (this.isActive()) {
+            Text('当前连接运行中，修改将在下次连接时生效。')
+              .fontSize(12)
+              .fontColor(COLOR_WARNING)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+              .padding({ left: 4, right: 4 })
+          }
+
+          // 1. Connection mode
+          Column({ space: 8 }) {
+            this.settingsCardTitle('连接模式')
+            Row({ space: 8 }) {
+              this.choiceChip('VPN 模式（全流量）', !this.setProxyOnly, 'mode', 0)
+              this.choiceChip('仅代理（SOCKS5）', this.setProxyOnly, 'mode', 1)
+            }
+            .width('100%')
+
+            this.settingsHint(this.setProxyOnly
+              ? '不创建系统 VPN 通道，仅在本机 127.0.0.1:10808 提供 SOCKS5 代理，由应用自行填写代理地址。'
+              : '创建系统 VPN 接管全部流量：VPN 虚拟网卡 → tun2socks → 本地 SOCKS5 → Xray → 代理服务器。')
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor(COLOR_CARD)
+          .borderRadius(12)
+
+          // 2. Routing
+          Column({ space: 8 }) {
+            this.settingsCardTitle('路由')
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text('绕过局域网与私有地址')
+                  .fontSize(13)
+                  .fontColor(COLOR_TEXT)
+                Text('内置规则：10/8、172.16/12、192.168/16、127/8、169.254/16、100.64/10、224/4 → 直连')
+                  .fontSize(11)
+                  .fontColor(COLOR_HINT)
+                  .width('100%')
+                  .textAlign(TextAlign.Start)
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.setBypassLan })
+                .selectedColor(COLOR_PRIMARY)
+                .onChange((isOn: boolean) => {
+                  this.setBypassLan = isOn;
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Text('域名解析策略')
+              .fontSize(13)
+              .fontColor(COLOR_TEXT)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+            Row({ space: 6 }) {
+              this.choiceChip('AsIs', this.setDomainStrategy === DOMAIN_STRATEGY_AS_IS, 'strategy', 0)
+              this.choiceChip('IPIfNonMatch', this.setDomainStrategy === DOMAIN_STRATEGY_IP_IF_NON_MATCH, 'strategy', 1)
+              this.choiceChip('IPOnDemand', this.setDomainStrategy === DOMAIN_STRATEGY_IP_ON_DEMAND, 'strategy', 2)
+            }
+            .width('100%')
+            this.settingsHint('AsIs：按目标原样匹配；IPIfNonMatch：域名规则未命中时解析出 IP 再匹配；IPOnDemand：匹配前立即解析域名。')
+
+            Row({ space: 6 }) {
+              Text('自定义规则')
+                .fontSize(13)
+                .fontColor(COLOR_TEXT)
+              Text('（从上到下优先匹配）')
+                .fontSize(11)
+                .fontColor(COLOR_HINT)
+              Blank()
+              Text(`${this.draftRules.length}/${ROUTE_RULE_MAX}`)
+                .fontSize(11)
+                .fontColor(COLOR_HINT)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            if (this.draftRules.length === 0) {
+              Text('暂无自定义规则')
+                .fontSize(12)
+                .fontColor(COLOR_HINT)
+                .width('100%')
+                .textAlign(TextAlign.Start)
+            }
+            ForEach(this.draftRules, (rule: RouteRule) => {
+              Row({ space: 6 }) {
+                Text(`${this.ruleKindLabel(rule.kind)} · ${rule.value}`)
+                  .fontSize(12)
+                  .fontColor(COLOR_TEXT)
+                  .layoutWeight(1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .textAlign(TextAlign.Start)
+                Text(this.ruleActionLabel(rule.action))
+                  .fontSize(11)
+                  .fontColor(COLOR_PRIMARY)
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .backgroundColor('#E8F0FF')
+                  .borderRadius(8)
+                Button('删除')
+                  .type(ButtonType.Capsule)
+                  .fontSize(11)
+                  .height(26)
+                  .fontColor(COLOR_DANGER)
+                  .backgroundColor('#FDECE8')
+                  .onClick(() => {
+                    this.removeDraftRule(rule.id);
+                  })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+            }, (rule: RouteRule) => `${rule.id}_${rule.kind}_${rule.value}_${rule.action}`)
+
+            Text('新增规则')
+              .fontSize(12)
+              .fontColor(COLOR_SUBTEXT)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+            Row({ space: 6 }) {
+              this.choiceChip('域名', this.ruleKind === RULE_KIND_DOMAIN, 'kind', 0)
+              this.choiceChip('IP/CIDR', this.ruleKind === RULE_KIND_IP, 'kind', 1)
+              this.choiceChip('关键词', this.ruleKind === RULE_KIND_KEYWORD, 'kind', 2)
+            }
+            .width('100%')
+            Row({ space: 6 }) {
+              this.choiceChip('代理', this.ruleAction === RULE_ACTION_PROXY, 'action', 0)
+              this.choiceChip('直连', this.ruleAction === RULE_ACTION_DIRECT, 'action', 1)
+              this.choiceChip('拦截', this.ruleAction === RULE_ACTION_BLOCK, 'action', 2)
+            }
+            .width('100%')
+            Row({ space: 6 }) {
+              TextInput({ text: this.ruleValue, placeholder: this.rulePlaceholder() })
+                .layoutWeight(1)
+                .height(36)
+                .fontSize(12)
+                .backgroundColor('#F7F8FA')
+                .onChange((value: string) => {
+                  this.ruleValue = value;
+                })
+              Button('添加')
+                .type(ButtonType.Capsule)
+                .fontSize(12)
+                .height(32)
+                .fontColor('#FFFFFF')
+                .backgroundColor(COLOR_PRIMARY)
+                .onClick(() => {
+                  this.addDraftRule();
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            this.settingsHint('域名规则同时匹配子域名；关键词按正则匹配域名中的任意位置；修改规则后点击底部「保存设置」生效。')
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor(COLOR_CARD)
+          .borderRadius(12)
+
+          // 3. DNS
+          Column({ space: 8 }) {
+            this.settingsCardTitle('DNS')
+            Row({ space: 8 }) {
+              Text('DNS 服务器')
+                .fontSize(13)
+                .fontColor(COLOR_TEXT)
+                .layoutWeight(1)
+              TextInput({ text: this.setDnsServer, placeholder: '1.1.1.1' })
+                .width(170)
+                .height(36)
+                .fontSize(13)
+                .backgroundColor('#F7F8FA')
+                .onChange((value: string) => {
+                  this.setDnsServer = value;
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            this.settingsHint('支持 IPv4 / IPv6。下发给系统 VPN（dnsAddresses），同时作为 Xray 内置 DNS 的上游服务器，默认 1.1.1.1。')
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor(COLOR_CARD)
+          .borderRadius(12)
+
+          // 4. Sniffing
+          Column({ space: 8 }) {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text('域名嗅探')
+                  .fontSize(13)
+                  .fontColor(COLOR_TEXT)
+                Text('从 TLS / HTTP / QUIC 握手中提取域名')
+                  .fontSize(11)
+                  .fontColor(COLOR_HINT)
+                  .width('100%')
+                  .textAlign(TextAlign.Start)
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.setSniffing })
+                .selectedColor(COLOR_PRIMARY)
+                .onChange((isOn: boolean) => {
+                  this.setSniffing = isOn;
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            if (this.setSniffing) {
+              Row({ space: 8 }) {
+                Column({ space: 2 }) {
+                  Text('仅用于路由（routeOnly）')
+                    .fontSize(13)
+                    .fontColor(COLOR_TEXT)
+                  Text('开启后只把嗅探到的域名用于路由匹配，不替换出站目标地址')
+                    .fontSize(11)
+                    .fontColor(COLOR_HINT)
+                    .width('100%')
+                    .textAlign(TextAlign.Start)
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.setSniffRouteOnly })
+                  .selectedColor(COLOR_PRIMARY)
+                  .onChange((isOn: boolean) => {
+                    this.setSniffRouteOnly = isOn;
+                  })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+            }
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor(COLOR_CARD)
+          .borderRadius(12)
+
+          // 5. MUX
+          Column({ space: 8 }) {
+            Row({ space: 8 }) {
+              Text('启用 MUX 多路复用')
+                .fontSize(13)
+                .fontColor(COLOR_TEXT)
+                .layoutWeight(1)
+                .textAlign(TextAlign.Start)
+              Toggle({ type: ToggleType.Switch, isOn: this.setMuxEnabled })
+                .selectedColor(COLOR_PRIMARY)
+                .onChange((isOn: boolean) => {
+                  this.setMuxEnabled = isOn;
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            if (this.setMuxEnabled) {
+              Row({ space: 8 }) {
+                Text('并发数')
+                  .fontSize(13)
+                  .fontColor(COLOR_TEXT)
+                  .layoutWeight(1)
+                TextInput({ text: this.setMuxConcurrency })
+                  .type(InputType.Number)
+                  .width(110)
+                  .height(36)
+                  .fontSize(13)
+                  .backgroundColor('#F7F8FA')
+                  .onChange((value: string) => {
+                    this.setMuxConcurrency = value;
+                  })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+            }
+            this.settingsHint('写入代理出站的 mux 配置，适用于 VLESS / VMess / Trojan / Shadowsocks 等基于 TCP 的协议；并发数范围 1–1024，默认 8。')
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor(COLOR_CARD)
+          .borderRadius(12)
+
+          // 6. MTU
+          Column({ space: 8 }) {
+            Row({ space: 8 }) {
+              Text('TUN MTU')
+                .fontSize(13)
+                .fontColor(COLOR_TEXT)
+                .layoutWeight(1)
+                .textAlign(TextAlign.Start)
+              TextInput({ text: this.setMtu })
+                .type(InputType.Number)
+                .width(110)
+                .height(36)
+                .fontSize(13)
+                .backgroundColor('#F7F8FA')
+                .onChange((value: string) => {
+                  this.setMtu = value;
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            this.settingsHint('范围 576–1500，默认 1500。同时作用于系统 VPN 接口与 tun2socks 数据面；仅代理模式下不生效。')
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor(COLOR_CARD)
+          .borderRadius(12)
+
+          // 7. Per-app proxy
+          Column({ space: 8 }) {
+            this.settingsCardTitle('分应用代理')
+            Row({ space: 6 }) {
+              this.choiceChip('关闭', this.setPerAppMode === PER_APP_OFF, 'perapp', 0)
+              this.choiceChip('排除以下应用', this.setPerAppMode === PER_APP_EXCLUDE, 'perapp', 1)
+              this.choiceChip('仅代理以下应用', this.setPerAppMode === PER_APP_ONLY, 'perapp', 2)
+            }
+            .width('100%')
+            if (this.setPerAppMode === PER_APP_EXCLUDE) {
+              this.settingsHint('以下应用不经过 VPN（每行一个包名，也可用逗号或空格分隔；本应用始终排除）。')
+              TextArea({ text: this.setExcludedApps, placeholder: 'com.example.browser' })
+                .width('100%')
+                .height(76)
+                .fontSize(12)
+                .backgroundColor('#F7F8FA')
+                .onChange((value: string) => {
+                  this.setExcludedApps = value;
+                })
+            } else if (this.setPerAppMode === PER_APP_ONLY) {
+              this.settingsHint('仅以下应用经过 VPN（每行一个包名；至少填写一个）。其余应用的流量不进入 VPN。')
+              TextArea({ text: this.setIncludedApps, placeholder: 'com.example.browser' })
+                .width('100%')
+                .height(76)
+                .fontSize(12)
+                .backgroundColor('#F7F8FA')
+                .onChange((value: string) => {
+                  this.setIncludedApps = value;
+                })
+            }
+            this.settingsHint('HarmonyOS 的 trustedApplications（仅代理列表内应用）与 blockedApplications（排除列表内应用）互斥，按所选模式只下发其中一个。')
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor(COLOR_CARD)
+          .borderRadius(12)
+        }
+        .width('100%')
+        .padding({ left: 0, right: 0, bottom: 8 })
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .align(Alignment.TopStart)
+      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
+
+      Row({ space: 10 }) {
+        Button('恢复默认')
+          .layoutWeight(1)
+          .height(42)
+          .fontSize(15)
+          .fontColor(COLOR_SUBTEXT)
+          .backgroundColor(COLOR_CARD)
+          .onClick(() => {
+            this.resetSettingsDraft();
+          })
+        Button('保存设置')
+          .layoutWeight(1)
+          .height(42)
+          .fontSize(15)
+          .fontColor('#FFFFFF')
+          .backgroundColor(COLOR_PRIMARY)
+          .onClick(() => {
+            this.saveSettingsDraft().catch(() => {
+              this.showToast('保存设置失败');
+            });
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .layoutWeight(1)
+  }
+
   build() {
     Stack() {
       Column({ space: 12 }) {
@@ -1620,8 +2260,10 @@ struct Index {
             this.nodesPanel()
           } else if (this.activeTab === TAB_SUBSCRIPTIONS) {
             this.subscriptionsPanel()
-          } else {
+          } else if (this.activeTab === TAB_LOGS) {
             this.logsPanel()
+          } else {
+            this.settingsPanel()
           }
         }
         .width('100%')

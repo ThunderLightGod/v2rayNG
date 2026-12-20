@@ -3,6 +3,17 @@
  * configuration generation.
  */
 import { invokeNative, NativeResponse } from './Native';
+import {
+  AppSettings,
+  DOMAIN_STRATEGY_AS_IS,
+  DOMAIN_STRATEGIES,
+  ROUTE_RULE_MAX,
+  RULE_ACTION_BLOCK,
+  RULE_ACTION_DIRECT,
+  RULE_KIND_IP,
+  RULE_KIND_KEYWORD,
+  RouteRule
+} from './Settings';
 
 export class V2Profile {
   guid: string = '';
@@ -276,8 +287,9 @@ export function profileToShareLink(profile: V2Profile): string {
  * Produces a runtime outbound object: the display name stored by libXray in
  * `sendThrough` is metadata only and must not be emitted (Xray would treat it
  * as a bind address), so it is dropped and a stable `proxy` tag is assigned.
+ * When MUX is enabled in the settings, the outbound's `mux` section is set.
  */
-export function buildRuntimeOutbound(profile: V2Profile): string {
+export function buildRuntimeOutbound(profile: V2Profile, settings?: AppSettings): string {
   const raw: Record<string, Object> = JSON.parse(profile.outboundJson) as Record<string, Object>;
   const clean: Record<string, Object> = {};
   const keys: string[] = Object.keys(raw);
@@ -289,38 +301,106 @@ export function buildRuntimeOutbound(profile: V2Profile): string {
     clean[key] = raw[key];
   }
   clean['tag'] = 'proxy';
+  if (settings !== undefined && settings.muxEnabled) {
+    const mux: Record<string, Object> = {};
+    mux['enabled'] = true;
+    mux['concurrency'] = settings.muxConcurrency;
+    clean['mux'] = mux;
+  }
   return JSON.stringify(clean);
 }
 
-const SOCKS_INBOUND: string = '{"tag":"socks-in","listen":"127.0.0.1","port":10808,"protocol":"socks",' +
-  '"settings":{"auth":"noauth","udp":true,"userLevel":0},' +
-  '"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":false}}';
+function buildSocksInbound(settings: AppSettings): string {
+  let sniffing: string = '{"enabled":false}';
+  if (settings.sniffing) {
+    const routeOnly: string = settings.sniffRouteOnly ? 'true' : 'false';
+    sniffing = '{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":' + routeOnly + '}';
+  }
+  return '{"tag":"socks-in","listen":"127.0.0.1","port":10808,"protocol":"socks",' +
+    '"settings":{"auth":"noauth","udp":true,"userLevel":0},"sniffing":' + sniffing + '}';
+}
 
 const DIRECT_OUTBOUND: string = '{"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"UseIP"}}';
 
 const BLOCK_OUTBOUND: string = '{"tag":"block","protocol":"blackhole","settings":{}}';
 
-const ROUTING_RULES: string = '{"type":"field","ip":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16",' +
+const LAN_ROUTING_RULE: string = '{"type":"field","ip":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16",' +
   '"127.0.0.0/8","169.254.0.0/16","100.64.0.0/10","224.0.0.0/4"],"outboundTag":"direct"}';
 
 function escapeJson(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function ruleActionTag(action: string): string {
+  if (action === RULE_ACTION_DIRECT) {
+    return 'direct';
+  }
+  if (action === RULE_ACTION_BLOCK) {
+    return 'block';
+  }
+  return 'proxy';
+}
+
+/**
+ * One custom routing rule as Xray routing-rule JSON. Domain rules match the
+ * domain and its subdomains, keyword rules become a domain regexp, IP rules
+ * take an address or CIDR.
+ */
+function buildCustomRule(rule: RouteRule): string {
+  let matcher: string = '';
+  if (rule.kind === RULE_KIND_IP) {
+    matcher = '"ip":[' + JSON.stringify(rule.value) + ']';
+  } else if (rule.kind === RULE_KIND_KEYWORD) {
+    matcher = '"domain":[' + JSON.stringify('regexp:.*' + escapeRegExp(rule.value.toLowerCase()) + '.*') + ']';
+  } else {
+    matcher = '"domain":[' + JSON.stringify('domain:' + rule.value.toLowerCase()) + ']';
+  }
+  return '{"type":"field",' + matcher + ',"outboundTag":"' + ruleActionTag(rule.action) + '"}';
+}
+
+function buildRoutingRules(settings: AppSettings): string {
+  const rules: string[] = [];
+  for (let i = 0; i < settings.rules.length && i < ROUTE_RULE_MAX; i++) {
+    rules.push(buildCustomRule(settings.rules[i]));
+  }
+  if (settings.bypassLan) {
+    rules.push(LAN_ROUTING_RULE);
+  }
+  return rules.join(',');
+}
+
+function resolveDomainStrategy(settings: AppSettings): string {
+  for (let i = 0; i < DOMAIN_STRATEGIES.length; i++) {
+    if (DOMAIN_STRATEGIES[i] === settings.domainStrategy) {
+      return settings.domainStrategy;
+    }
+  }
+  return DOMAIN_STRATEGY_AS_IS;
+}
+
 /**
  * Builds the full Xray configuration: a local SOCKS inbound (consumed by
- * tun2socks), the selected proxy as the first/default outbound, and direct
- * routing for private address ranges.
+ * tun2socks or by SOCKS5 clients in proxy-only mode), the selected proxy as
+ * the first/default outbound, the user's routing rules followed by the
+ * optional LAN bypass, DNS, sniffing and MUX options from the settings.
  */
-export function buildRuntimeConfig(profile: V2Profile, logPath: string): string {
-  const proxy: string = buildRuntimeOutbound(profile);
+export function buildRuntimeConfig(profile: V2Profile, logPath: string, settings?: AppSettings): string {
+  const effective: AppSettings = settings ?? new AppSettings();
+  const proxy: string = buildRuntimeOutbound(profile, effective);
   const logSection: string = logPath.length > 0
     ? `{"loglevel":"info","error":"${escapeJson(logPath)}"}`
     : '{"loglevel":"warning"}';
+  const dnsSection: string = '{"servers":[' + JSON.stringify(effective.dnsServer) + ']}';
   return '{"log":' + logSection +
-    ',"inbounds":[' + SOCKS_INBOUND + ']' +
+    ',"dns":' + dnsSection +
+    ',"inbounds":[' + buildSocksInbound(effective) + ']' +
     ',"outbounds":[' + proxy + ',' + DIRECT_OUTBOUND + ',' + BLOCK_OUTBOUND + ']' +
-    ',"routing":{"domainStrategy":"AsIs","rules":[' + ROUTING_RULES + ']}}';
+    ',"routing":{"domainStrategy":' + JSON.stringify(resolveDomainStrategy(effective)) +
+    ',"rules":[' + buildRoutingRules(effective) + ']}}';
 }
 
 export function profileSummary(profile: V2Profile): string {

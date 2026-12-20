@@ -21,7 +21,8 @@ import {
 } from '../core/Native';
 import { buildRuntimeConfig, V2Profile } from '../core/Profiles';
 import { appendTextFile, pathIn, truncateIfLarge, writeTextFile, writeVpnStatus } from '../core/FileStore';
-import { buildVpnConfig } from '../core/VpnConfigBuilder';
+import { buildVpnConfig, clampMtu } from '../core/VpnConfigBuilder';
+import { AppSettings, parseSettings } from '../core/Settings';
 import {
   XRAY_ERROR_LOG_FILE,
   VPN_COMMAND_KEY,
@@ -31,6 +32,8 @@ import {
   VPN_PARAM_MTU,
   VPN_PARAM_OUTBOUND,
   VPN_PARAM_PROFILE_NAME,
+  VPN_PARAM_SETTINGS,
+  VPN_PROXY_ONLY_MESSAGE,
   VPN_SOCKS_PORT,
   VPN_STATUS_FILE,
   VpnState,
@@ -52,6 +55,10 @@ export default class V2rayVpnAbility extends VpnExtensionAbility {
   private tick: number = 0;
   private cleaningUp: boolean = false;
   private sessionId: string = '';
+  private settings: AppSettings = new AppSettings();
+  private proxyOnly: boolean = false;
+  /** True while the core session is up (Xray listening), VPN or SOCKS-only. */
+  private active: boolean = false;
 
   onCreate(want: Want): void {
     this.sessionId = Date.now().toString();
@@ -78,7 +85,7 @@ export default class V2rayVpnAbility extends VpnExtensionAbility {
       return;
     }
     this.log(`收到新的启动请求 startId=${startId}, session=${this.sessionId}`);
-    if (this.cleaningUp || this.vpnConnection !== null) {
+    if (this.cleaningUp || this.vpnConnection !== null || this.active) {
       // A start request for an already active session is ignored; the user
       // must disconnect first.
       this.log('已有会话在运行或正在清理，忽略本次启动请求');
@@ -91,7 +98,7 @@ export default class V2rayVpnAbility extends VpnExtensionAbility {
 
   onDestroy(): void {
     this.log(`VPN 扩展即将销毁 session=${this.sessionId}`);
-    if (this.vpnConnection !== null || this.tunFd >= 0) {
+    if (this.vpnConnection !== null || this.tunFd >= 0 || this.active) {
       this.cleanup('stopped', '已断开').catch((error: Object) => {
         this.log(`销毁清理异常: ${this.errorMessage(error)}`);
       });
@@ -105,24 +112,34 @@ export default class V2rayVpnAbility extends VpnExtensionAbility {
     try {
       const outboundJson: string = this.getStringParameter(want, VPN_PARAM_OUTBOUND, '');
       this.profileName = this.getStringParameter(want, VPN_PARAM_PROFILE_NAME, '');
-      this.mtu = this.parseIntParameter(want, VPN_PARAM_MTU, VPN_MTU_DEFAULT);
+      this.settings = parseSettings(this.getStringParameter(want, VPN_PARAM_SETTINGS, ''));
+      this.proxyOnly = this.settings.proxyOnly;
+      this.mtu = clampMtu(this.parseIntParameter(want, VPN_PARAM_MTU, this.settings.mtu));
       if (outboundJson.length === 0) {
         throw new Error('缺少节点配置');
       }
-      this.writeStatus('starting', '正在建立 VPN 通道…', 0, 0);
+      this.writeStatus('starting', this.proxyOnly ? '正在启动仅代理模式…' : '正在建立 VPN 通道…', 0, 0);
       const filesDir: string = this.context.filesDir;
       const logPath: string = pathIn(filesDir, XRAY_ERROR_LOG_FILE);
       writeTextFile(logPath, '');
       const profile: V2Profile = new V2Profile();
       profile.name = this.profileName;
       profile.outboundJson = outboundJson;
-      const configJson: string = buildRuntimeConfig(profile, logPath);
-      this.log(`准备启动: 节点=${this.profileName}, mtu=${this.mtu}, socks=127.0.0.1:${this.socksPort}, configBytes=${configJson.length}`);
+      const configJson: string = buildRuntimeConfig(profile, logPath, this.settings);
+      this.log(`准备启动: 节点=${this.profileName}, 模式=${this.proxyOnly ? '仅代理' : 'VPN'}, mtu=${this.mtu}, ` +
+        `socks=127.0.0.1:${this.socksPort}, configBytes=${configJson.length}`);
+      this.log(`运行设置: dns=${this.settings.dnsServer}, domainStrategy=${this.settings.domainStrategy}, ` +
+        `bypassLan=${this.settings.bypassLan}, sniffing=${this.settings.sniffing}, routeOnly=${this.settings.sniffRouteOnly}, ` +
+        `mux=${this.settings.muxEnabled}, muxConcurrency=${this.settings.muxConcurrency}, rules=${this.settings.rules.length}, ` +
+        `perAppMode=${this.settings.perAppMode}, excluded=${this.settings.excludedApps.length}, ` +
+        `included=${this.settings.includedApps.length}`);
 
-      this.vpnConnection = vpnExtension.createVpnConnection(this.context);
-      const vpnConfig: vpnExtension.VpnConfig = buildVpnConfig(this.mtu);
-      this.tunFd = await this.vpnConnection.create(vpnConfig);
-      this.log(`VPN 通道已创建 tunFd=${this.tunFd}`);
+      if (!this.proxyOnly) {
+        this.vpnConnection = vpnExtension.createVpnConnection(this.context);
+        const vpnConfig: vpnExtension.VpnConfig = buildVpnConfig(this.mtu, this.settings);
+        this.tunFd = await this.vpnConnection.create(vpnConfig);
+        this.log(`VPN 通道已创建 tunFd=${this.tunFd}`);
+      }
 
       const startPayload: string = JSON.stringify({ configJSON: configJson });
       const startResponse: NativeResponse<Object> = invokeNative<Object>('runXrayFromJson', startPayload);
@@ -131,12 +148,23 @@ export default class V2rayVpnAbility extends VpnExtensionAbility {
       }
       this.log(`Xray 内核已启动 version=${getXrayVersion()}`);
 
+      this.tick = 0;
+      if (this.proxyOnly) {
+        // Proxy-only mode: no system VPN tunnel and no tun2socks process; the
+        // Xray SOCKS5 inbound on 127.0.0.1:10808 is the whole data plane.
+        this.active = true;
+        this.log('仅代理模式：未创建 VPN 通道与 tun2socks，本地 SOCKS5 代理已就绪');
+        this.writeStatus('running', VPN_PROXY_ONLY_MESSAGE, 0, 0);
+        this.startStatusTimer();
+        return;
+      }
+
       const tunResult = startNativeTun(this.tunFd, this.socksPort, this.mtu);
       if (!tunResult.success) {
         throw new Error(`tun2socks 启动失败: ${tunResult.error ?? '未知错误'}`);
       }
       this.log('tun2socks 数据面已启动');
-      this.tick = 0;
+      this.active = true;
       this.writeStatus('running', '代理已连接', 0, 0);
       this.startStatusTimer();
     } catch (error) {
@@ -172,6 +200,10 @@ export default class V2rayVpnAbility extends VpnExtensionAbility {
       });
       return;
     }
+    if (this.proxyOnly) {
+      this.writeStatus('running', VPN_PROXY_ONLY_MESSAGE, 0, 0);
+      return;
+    }
     this.writeStatus('running', '代理已连接', tunUploadBytes(), tunDownloadBytes());
   }
 
@@ -181,12 +213,14 @@ export default class V2rayVpnAbility extends VpnExtensionAbility {
     }
     this.cleaningUp = true;
     this.stopStatusTimer();
-    this.log(`开始清理 tunFd=${this.tunFd}`);
-    try {
-      stopNativeTun();
-      this.log('tun2socks 已停止');
-    } catch (error) {
-      this.log(`停止 tun2socks 异常: ${this.errorMessage(error)}`);
+    this.log(`开始清理 tunFd=${this.tunFd} proxyOnly=${this.proxyOnly}`);
+    if (!this.proxyOnly) {
+      try {
+        stopNativeTun();
+        this.log('tun2socks 已停止');
+      } catch (error) {
+        this.log(`停止 tun2socks 异常: ${this.errorMessage(error)}`);
+      }
     }
     try {
       const stopResponse: NativeResponse<Object> = stopNativeXray();
@@ -204,6 +238,7 @@ export default class V2rayVpnAbility extends VpnExtensionAbility {
     }
     this.vpnConnection = null;
     this.tunFd = -1;
+    this.active = false;
     this.writeStatus(finalState, finalMessage, 0, 0);
     this.log('清理完成');
     this.cleaningUp = false;

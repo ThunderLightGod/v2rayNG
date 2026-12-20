@@ -6,11 +6,13 @@
  * the Xray routing rules, and the app's own traffic (including Xray's outbound
  * connections to the proxy server) is blocked from entering the TUN, exactly
  * like the Android app excluding itself from the VPN.
+ *
+ * DNS, MTU and per-application proxy come from the application settings.
  */
 import { vpnExtension } from '@kit.NetworkKit';
+import { AppSettings, PER_APP_EXCLUDE, PER_APP_LIST_MAX, PER_APP_ONLY } from './Settings';
 import {
   VPN_BUNDLE_NAME,
-  VPN_DNS,
   VPN_INTERFACE_NAME,
   VPN_IPV4_CLIENT,
   VPN_IPV4_PREFIX,
@@ -61,7 +63,44 @@ export function clampMtu(value: number): number {
   return Math.max(576, Math.min(1500, Math.round(value)));
 }
 
-export function buildVpnConfig(mtu: number): vpnExtension.VpnConfig {
+/**
+ * Per-application proxy. VpnConfig docs: trustedApplications is the list of
+ * apps that are proxied by the VPN, blockedApplications is the list of apps
+ * that are NOT proxied, and the two fields are mutually exclusive.
+ * - only: trustedApplications = chosen apps. The app itself is not listed, so
+ *   Xray's own outbound traffic bypasses the tunnel.
+ * - exclude: blockedApplications = the app itself + chosen apps.
+ * - off: blockedApplications = the app itself only.
+ */
+function applyPerAppPolicy(config: vpnExtension.VpnConfig, settings: AppSettings): void {
+  if (settings.perAppMode === PER_APP_ONLY) {
+    const trusted: string[] = [];
+    for (let i = 0; i < settings.includedApps.length && trusted.length < PER_APP_LIST_MAX; i++) {
+      const name: string = settings.includedApps[i];
+      if (name !== VPN_BUNDLE_NAME && name.length > 0 && trusted.indexOf(name) < 0) {
+        trusted.push(name);
+      }
+    }
+    if (trusted.length > 0) {
+      config.trustedApplications = trusted;
+      return;
+    }
+    // Empty "only" list would proxy nothing; fall back to proxying everything.
+  }
+  const blocked: string[] = [VPN_BUNDLE_NAME];
+  if (settings.perAppMode === PER_APP_EXCLUDE) {
+    for (let i = 0; i < settings.excludedApps.length && blocked.length < PER_APP_LIST_MAX + 1; i++) {
+      const name: string = settings.excludedApps[i];
+      if (name !== VPN_BUNDLE_NAME && name.length > 0 && blocked.indexOf(name) < 0) {
+        blocked.push(name);
+      }
+    }
+  }
+  config.blockedApplications = blocked;
+}
+
+export function buildVpnConfig(mtu: number, settings?: AppSettings): vpnExtension.VpnConfig {
+  const effective: AppSettings = settings ?? new AppSettings();
   const addresses: Array<vpnExtension.LinkAddress> = [
     {
       address: { address: VPN_IPV4_CLIENT, family: FAMILY_IPV4 },
@@ -76,12 +115,12 @@ export function buildVpnConfig(mtu: number): vpnExtension.VpnConfig {
   const config: vpnExtension.VpnConfig = {
     addresses: addresses,
     routes: routes,
-    dnsAddresses: [VPN_DNS],
+    dnsAddresses: [effective.dnsServer],
     mtu: clampMtu(mtu),
     isIPv4Accepted: true,
     isIPv6Accepted: true,
-    isBlocking: false,
-    blockedApplications: [VPN_BUNDLE_NAME]
+    isBlocking: false
   };
+  applyPerAppPolicy(config, effective);
   return config;
 }

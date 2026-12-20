@@ -13,6 +13,10 @@ export const VPN_COMMAND_STOP: string = 'stop';
 export const VPN_PARAM_OUTBOUND: string = 'outboundJson';
 export const VPN_PARAM_PROFILE_NAME: string = 'profileName';
 export const VPN_PARAM_MTU: string = 'mtu';
+export const VPN_PARAM_SETTINGS: string = 'settingsJson';
+
+/** Status message while the core runs without a system VPN tunnel. */
+export const VPN_PROXY_ONLY_MESSAGE: string = '仅代理模式：SOCKS5 已监听 127.0.0.1:10808';
 
 export const VPN_SOCKS_HOST: string = '127.0.0.1';
 export const VPN_SOCKS_PORT: number = 10808;
